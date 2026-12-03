@@ -35,7 +35,7 @@ app.post("/api/chat", async (req, res) => {
     if (!r.ok) throw new Error(`Ollama request failed (${r.status})`);
 
     const data = await r.json();
-    return res.json({ response: data.message?.content ?? "" });
+    return res.json({ response: data.message?.content ?? "", responseData: data });
   } catch (err) {
     console.error(err);
     return res.status(500).json({ error: "AI service failed" });
