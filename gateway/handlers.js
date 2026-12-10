@@ -9,6 +9,7 @@ const routineModel = require("../models/routineModel");
 const { broadcastToUser } = require("./broadcast");
 const routineRunner = require("../services/routineRunner");
 const routineScheduler = require("../services/routineScheduler");
+const taskRunner = require("../services/taskRunner");
 const { streamChat } = require("./ollama");
 
 const EMPTY_SHA256 = crypto.createHash("sha256").update("").digest("hex");
@@ -92,10 +93,12 @@ async function runChat(ctx, { conversationId, messageId, text }) {
   } finally {
     ctx.streams.delete(messageId);
   }
+
+  return full;
 }
 
 async function handleUserMessage(ctx, envelope) {
-  const { clientMsgId, conversationId, text } = envelope.payload || {};
+  const { clientMsgId, conversationId, text, mode, tool } = envelope.payload || {};
   if (typeof text !== "string" || !text.trim()) {
     await ack(ctx, envelope.id, "rejected", "text_required");
     return;
@@ -136,6 +139,37 @@ async function handleUserMessage(ctx, envelope) {
       return;
     }
     throw err;
+  }
+
+  if (mode === "act") {
+    const { task, specs } = await taskRunner.startTask({
+      userId: ctx.userId,
+      tenantId: ctx.tenantId,
+      conversationId: conversation.id,
+      text,
+      mode: "act",
+      tool,
+    });
+    await ack(ctx, envelope.id, "accepted");
+    if (specs.length) return;
+
+    const assistantId = uuid();
+    await chatModel.addMessage({
+      id: assistantId,
+      conversationId: conversation.id,
+      role: "assistant",
+      text: "",
+      senderId: null,
+      clientMsgId: null,
+    });
+    runChat(ctx, {
+      conversationId: conversation.id,
+      messageId: assistantId,
+      text,
+    })
+      .then(() => taskRunner.completeSimpleTask(task, "Completed."))
+      .catch((err) => console.error("act chat failed", err.message));
+    return;
   }
 
   const assistantId = uuid();
@@ -188,13 +222,60 @@ async function handleCancel(ctx, envelope) {
     controller.abort();
   }
   ctx.streams.clear();
+  await taskRunner.cancelActiveForUser(ctx.userId);
   await ack(ctx, envelope.id, "accepted");
 }
 
 async function handleDeviceState(ctx, envelope) {
   const state = envelope.payload?.state || "awake";
   await chatModel.touchDevice(ctx.userId, state, envelope.payload?.name, envelope.payload?.platform);
+  await taskRunner.resumeWaiting(ctx.userId);
   await ack(ctx, envelope.id, "accepted");
+}
+
+async function handleTaskRequest(ctx, envelope) {
+  const { text, mode, tool, conversationId, title } = envelope.payload || {};
+  if (typeof text !== "string" || !text.trim()) {
+    await ack(ctx, envelope.id, "rejected", "text_required");
+    return;
+  }
+  const { task } = await taskRunner.startTask({
+    userId: ctx.userId,
+    tenantId: ctx.tenantId,
+    conversationId,
+    text,
+    mode: mode || "act",
+    title,
+    tool,
+  });
+  await ack(ctx, envelope.id, "accepted");
+  await sendFrame(ctx, "task.accepted", { taskId: task.id, status: task.status });
+}
+
+async function handleTaskCancel(ctx, envelope) {
+  const taskId = envelope.payload?.taskId;
+  if (!taskId) {
+    await ack(ctx, envelope.id, "rejected", "task_required");
+    return;
+  }
+  const result = await taskRunner.cancelTask(ctx.userId, taskId);
+  await ack(ctx, envelope.id, result.ok ? "accepted" : "rejected", result.reason);
+}
+
+async function handleApprovalDecision(ctx, envelope) {
+  const approvalId = envelope.payload?.approvalId || envelope.payload?.requestId;
+  const decision = envelope.payload?.decision;
+  if (!approvalId) {
+    await ack(ctx, envelope.id, "rejected", "approval_required");
+    return;
+  }
+  const result = await taskRunner.resolveApproval(ctx.userId, approvalId, decision);
+  await ack(ctx, envelope.id, result.ok ? "accepted" : "rejected", result.reason);
+}
+
+async function handleToolResult(ctx, envelope) {
+  const handled = await taskRunner.handleToolResult(ctx.userId, envelope.payload || {});
+  await ack(ctx, envelope.id, handled ? "accepted" : "rejected", handled ? undefined : "unknown_call");
 }
 
 async function sendRoutineState(ctx, requestId) {
@@ -435,6 +516,14 @@ async function handleMessage(ctx, raw) {
       return handleCancel(ctx, envelope);
     case "device.state":
       return handleDeviceState(ctx, envelope);
+    case "task.request":
+      return handleTaskRequest(ctx, envelope);
+    case "task.cancel":
+      return handleTaskCancel(ctx, envelope);
+    case "approval.decision":
+      return handleApprovalDecision(ctx, envelope);
+    case "tool.result":
+      return handleToolResult(ctx, envelope);
     case "routine.list":
       return handleRoutineList(ctx, envelope);
     case "routine.run_now":

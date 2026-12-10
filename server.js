@@ -9,6 +9,8 @@ const healthRoutes = require("./routes/healthRoutes");
 const authRoutes = require("./routes/authRoutes");
 const adminAuthRoutes = require("./routes/adminAuthRoutes");
 const adminRoutes = require("./routes/adminRoutes");
+const agentRoutes = require("./routes/agentRoutes");
+const policyRoutes = require("./routes/policyRoutes");
 const authController = require("./controllers/userControllers/authController");
 const { attachGateway } = require("./gateway/server");
 const routineScheduler = require("./services/routineScheduler");
@@ -68,6 +70,8 @@ function createApp() {
   app.post("/v1/support/exchange", authController.supportExchange);
   app.use("/v1/admin/auth", adminAuthRoutes);
   app.use("/v1/admin", adminRoutes);
+  app.use("/v1/agent", agentRoutes);
+  app.use("/v1/policies", policyRoutes);
 
   return app;
 }

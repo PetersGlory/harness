@@ -1,7 +1,9 @@
 const express = require("express");
 
 const { requireAdmin, tenantScope } = require("../middleware/auth");
+const { requireStepUp } = require("../middleware/stepUp");
 const readController = require("../controllers/adminControllers/readController");
+const writeController = require("../controllers/adminControllers/writeController");
 
 const router = express.Router();
 
@@ -23,6 +25,62 @@ router.get("/tenants/:tenantId/modes", tenantScope, readController.listModes);
 
 router.get("/tenants/:tenantId/devices", tenantScope, readController.listDevices);
 router.get("/tenants/:tenantId/policy/effective", tenantScope, readController.effectivePolicy);
+
+router.get("/tenants/:tenantId/policies", tenantScope, writeController.listPolicies);
+router.get("/tenants/:tenantId/policies/:policyId", tenantScope, writeController.getPolicy);
+router.post(
+  "/tenants/:tenantId/policies",
+  tenantScope,
+  requireStepUp(),
+  writeController.createPolicy
+);
+router.post(
+  "/tenants/:tenantId/policies/:policyId/publish",
+  tenantScope,
+  requireStepUp(),
+  writeController.publishPolicy
+);
+
+router.get("/tenants/:tenantId/enrollment", tenantScope, writeController.listEnrollment);
+router.post(
+  "/tenants/:tenantId/enrollment",
+  tenantScope,
+  requireStepUp(),
+  writeController.createEnrollment
+);
+router.post(
+  "/tenants/:tenantId/enrollment/:enrollmentId/revoke",
+  tenantScope,
+  requireStepUp(),
+  writeController.revokeEnrollment
+);
+
+router.patch(
+  "/tenants/:tenantId/users/:userId",
+  tenantScope,
+  requireStepUp(),
+  writeController.updateUser
+);
+
+router.post(
+  "/tenants/:tenantId/groups",
+  tenantScope,
+  requireStepUp(),
+  writeController.createGroup
+);
+router.patch(
+  "/tenants/:tenantId/groups/:groupId",
+  tenantScope,
+  requireStepUp(),
+  writeController.updateGroup
+);
+
+router.post(
+  "/tenants/:tenantId/devices/:deviceId/revoke",
+  tenantScope,
+  requireStepUp(),
+  writeController.revokeDevice
+);
 
 router.get("/tenants/:tenantId/audit/verify", tenantScope, readController.verifyAudit);
 router.get("/tenants/:tenantId/audit/export.csv", tenantScope, readController.exportAudit);

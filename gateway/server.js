@@ -4,6 +4,7 @@ const { verifyAccess } = require("../utils/jwt");
 const { handleMessage, sendFrame } = require("./handlers");
 const settingsModel = require("../models/settingsModel");
 const registry = require("./registry");
+const taskRunner = require("../services/taskRunner");
 
 function attachGateway(httpServer) {
   const wss = new WebSocketServer({ noServer: true });
@@ -50,6 +51,10 @@ function attachGateway(httpServer) {
     };
 
     registry.add(ctx);
+
+    taskRunner.resumeWaiting(ctx.userId).catch((err) =>
+      console.error("resume waiting failed", err.message)
+    );
 
     settingsModel
       .get(ctx.userId)

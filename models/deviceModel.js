@@ -14,6 +14,14 @@ async function listByUser(userId, limit = 100) {
   );
 }
 
+async function latestByUser(userId) {
+  const rows = await query(
+    "SELECT id, state, device_key, last_seen FROM devices WHERE user_id = ? AND revoked_at IS NULL ORDER BY last_seen DESC LIMIT 1",
+    [userId]
+  );
+  return rows[0] || null;
+}
+
 async function revoke(deviceId, tenantId) {
   await query(
     "UPDATE devices d JOIN users u ON u.id = d.user_id SET d.revoked_at = NOW() WHERE d.id = ? AND u.tenant_id = ?",
@@ -42,4 +50,4 @@ async function upsertState({ id, userId, deviceKey, name, platform, state }) {
   return id;
 }
 
-module.exports = { listByTenant, listByUser, revoke, upsertState };
+module.exports = { listByTenant, listByUser, latestByUser, revoke, upsertState };

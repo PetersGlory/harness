@@ -46,4 +46,24 @@ async function updatePassword(tenantId, userId, passwordHash) {
   ]);
 }
 
-module.exports = { listByTenant, get, create, updateStatus, updatePassword };
+async function updateAdmin(tenantId, userId, { displayName, status, role }) {
+  const sets = [];
+  const params = [];
+  if (displayName !== undefined) {
+    sets.push("display_name = ?");
+    params.push(displayName || null);
+  }
+  if (status !== undefined) {
+    sets.push("status = ?");
+    params.push(status);
+  }
+  if (role !== undefined) {
+    sets.push("role = ?");
+    params.push(role);
+  }
+  if (!sets.length) return;
+  params.push(userId, tenantId);
+  await query(`UPDATE users SET ${sets.join(", ")} WHERE id = ? AND tenant_id = ?`, params);
+}
+
+module.exports = { listByTenant, get, create, updateStatus, updatePassword, updateAdmin };
