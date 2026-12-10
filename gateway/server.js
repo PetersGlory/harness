@@ -1,7 +1,8 @@
 const crypto = require("crypto");
 const { WebSocketServer, WebSocket } = require("ws");
 const { verifyAccess } = require("../utils/jwt");
-const { handleMessage } = require("./handlers");
+const { handleMessage, sendFrame } = require("./handlers");
+const settingsModel = require("../models/settingsModel");
 const registry = require("./registry");
 
 function attachGateway(httpServer) {
@@ -49,6 +50,16 @@ function attachGateway(httpServer) {
     };
 
     registry.add(ctx);
+
+    settingsModel
+      .get(ctx.userId)
+      .then(({ doc, version }) => {
+        if (ws.readyState === 1) {
+          return sendFrame(ctx, "settings.updated", { ...doc, version });
+        }
+        return null;
+      })
+      .catch((err) => console.error("settings push failed", err.message));
 
     ws.on("message", (data) => {
       handleMessage(ctx, data).catch((err) => {

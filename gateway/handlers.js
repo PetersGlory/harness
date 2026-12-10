@@ -2,9 +2,37 @@ const crypto = require("crypto");
 const { build } = require("../utils/envelope");
 const { uuid } = require("../utils/security");
 const chatModel = require("../models/chatModel");
+const settingsModel = require("../models/settingsModel");
+const memoryModel = require("../models/memoryModel");
+const modeModel = require("../models/modeModel");
+const routineModel = require("../models/routineModel");
+const { broadcastToUser } = require("./broadcast");
+const routineRunner = require("../services/routineRunner");
+const routineScheduler = require("../services/routineScheduler");
 const { streamChat } = require("./ollama");
 
 const EMPTY_SHA256 = crypto.createHash("sha256").update("").digest("hex");
+
+const MEMORY_PATH_RE = /^[A-Za-z0-9._/-]{1,255}$/;
+const MEMORY_MAX_FILE_BYTES = Number(process.env.MEMORY_MAX_FILE_BYTES || 1048576);
+const MEMORY_MAX_TOTAL_BYTES = Number(process.env.MEMORY_MAX_TOTAL_BYTES || 10485760);
+const SETTINGS_PHOTO_MAX_BYTES = Number(process.env.SETTINGS_PHOTO_MAX_BYTES || 524288);
+const SETTINGS_FIELDS = [
+  "agentName",
+  "tone",
+  "avatar",
+  "voice",
+  "language",
+  "theme",
+  "username",
+  "photo",
+];
+
+function isValidMemoryPath(file) {
+  if (typeof file !== "string" || !MEMORY_PATH_RE.test(file)) return false;
+  if (file.startsWith("/") || file.includes("..")) return false;
+  return true;
+}
 
 async function sendFrame(ctx, type, payload) {
   if (!ctx.ws || ctx.ws.readyState !== 1) return null;
@@ -169,14 +197,86 @@ async function handleDeviceState(ctx, envelope) {
   await ack(ctx, envelope.id, "accepted");
 }
 
+async function sendRoutineState(ctx, requestId) {
+  const routines = await routineModel.listByUser(ctx.userId);
+  const missed = await routineModel.missedForUser(ctx.userId);
+  const payload = {
+    routines: routines.map((r) => ({
+      id: r.id,
+      name: r.name,
+      intervalMs: Number(r.interval_ms),
+      nextRunAt: Number(r.next_run_at),
+      paused: Boolean(r.paused),
+    })),
+    missed: missed.map((m) => ({
+      routineId: m.routineId,
+      runId: m.runId,
+      name: m.name,
+      scheduledFor: Number(m.scheduledFor),
+    })),
+  };
+  if (requestId) payload.requestId = requestId;
+  return sendFrame(ctx, "routine.state", payload);
+}
+
 async function handleRoutineList(ctx, envelope) {
   await ack(ctx, envelope.id, "accepted");
-  await sendFrame(ctx, "routine.state", { routines: [], missed: [] });
+  await sendRoutineState(ctx, envelope.payload?.requestId);
+}
+
+async function handleRoutineRunNow(ctx, envelope) {
+  const { routineId, missedRunId, groupId } = envelope.payload || {};
+  if (groupId) {
+    await ack(ctx, envelope.id, "rejected", "group_not_supported");
+    return;
+  }
+  if (!routineId) {
+    await ack(ctx, envelope.id, "rejected", "routine_required");
+    return;
+  }
+
+  const routine = await routineModel.getOwned(ctx.userId, routineId);
+  if (!routine) {
+    await ack(ctx, envelope.id, "rejected", "not_found");
+    return;
+  }
+
+  let runId = missedRunId;
+  if (runId) {
+    const run = await routineModel.getRun(runId);
+    if (!run || run.routine_id !== routineId) {
+      await ack(ctx, envelope.id, "rejected", "run_not_found");
+      return;
+    }
+    if (run.status === "running" || run.status === "done") {
+      await ack(ctx, envelope.id, "duplicate");
+      return;
+    }
+  } else {
+    runId = uuid();
+    const created = await routineModel.createRun({
+      id: runId,
+      routineId,
+      scheduledFor: Date.now(),
+      status: "pending",
+    });
+    if (!created) {
+      await ack(ctx, envelope.id, "duplicate");
+      return;
+    }
+  }
+
+  await ack(ctx, envelope.id, "accepted");
+  routineRunner
+    .runRoutine(routine, runId)
+    .then(() => routineScheduler.broadcastRoutineState(ctx.userId))
+    .catch((err) => console.error("run_now failed", err.message));
 }
 
 async function handleModeList(ctx, envelope) {
+  const modes = await modeModel.listByTenant(ctx.tenantId);
   await ack(ctx, envelope.id, "accepted");
-  await sendFrame(ctx, "mode.state", { modes: [] });
+  await sendFrame(ctx, "mode.state", { modes });
 }
 
 async function handleUsersList(ctx, envelope) {
@@ -194,12 +294,121 @@ async function handleUsersList(ctx, envelope) {
 }
 
 async function handleMemoryRead(ctx, envelope) {
+  const file = envelope.payload?.file;
+  if (!isValidMemoryPath(file)) {
+    await ack(ctx, envelope.id, "rejected", "invalid_file");
+    return;
+  }
+
+  const row = await memoryModel.get(ctx.userId, file);
   await ack(ctx, envelope.id, "accepted");
-  await sendFrame(ctx, "memory.state", {
-    file: envelope.payload?.file || "",
-    content: "",
-    sha256: EMPTY_SHA256,
-    version: 1,
+  await sendFrame(
+    ctx,
+    "memory.state",
+    row
+      ? {
+          file: row.file,
+          content: row.content,
+          sha256: row.sha256,
+          version: row.version,
+        }
+      : { file, content: "", sha256: EMPTY_SHA256, version: 0 }
+  );
+}
+
+async function handleMemorySave(ctx, envelope) {
+  const { file, content, baseSha256 } = envelope.payload || {};
+  if (!isValidMemoryPath(file)) {
+    await ack(ctx, envelope.id, "rejected", "invalid_file");
+    return;
+  }
+  if (typeof content !== "string") {
+    await ack(ctx, envelope.id, "rejected", "content_required");
+    return;
+  }
+  if (typeof baseSha256 !== "string") {
+    await ack(ctx, envelope.id, "rejected", "base_sha_required");
+    return;
+  }
+  if (Buffer.byteLength(content, "utf8") > MEMORY_MAX_FILE_BYTES) {
+    await ack(ctx, envelope.id, "rejected", "file_too_large");
+    return;
+  }
+
+  const sha256 = crypto.createHash("sha256").update(content).digest("hex");
+  const result = await memoryModel.saveIfSha({
+    userId: ctx.userId,
+    file,
+    content,
+    baseSha256,
+    sha256,
+    maxFileBytes: MEMORY_MAX_FILE_BYTES,
+    maxTotalBytes: MEMORY_MAX_TOTAL_BYTES,
+  });
+
+  if (result.conflict) {
+    await ack(ctx, envelope.id, "rejected", "conflict");
+    return;
+  }
+  if (result.tooLarge) {
+    await ack(ctx, envelope.id, "rejected", "quota_exceeded");
+    return;
+  }
+
+  await ack(ctx, envelope.id, "accepted");
+  await broadcastToUser(ctx.userId, "memory.state", {
+    file,
+    content,
+    sha256,
+    version: result.version,
+  });
+}
+
+async function handleSettingsUpdate(ctx, envelope) {
+  const payload = envelope.payload || {};
+  const baseVersion = Number(payload.baseVersion);
+  if (payload.baseVersion === undefined || payload.baseVersion === null || Number.isNaN(baseVersion)) {
+    await ack(ctx, envelope.id, "rejected", "base_version_required");
+    return;
+  }
+
+  const patch = {};
+  for (const field of SETTINGS_FIELDS) {
+    if (!(field in payload)) continue;
+    const value = payload[field];
+    if (value === null) {
+      patch[field] = null;
+      continue;
+    }
+    if (typeof value !== "string") {
+      await ack(ctx, envelope.id, "rejected", `invalid_${field}`);
+      return;
+    }
+    if (field === "photo" && Buffer.byteLength(value, "utf8") > SETTINGS_PHOTO_MAX_BYTES) {
+      await ack(ctx, envelope.id, "rejected", "photo_too_large");
+      return;
+    }
+    if (value.length > 4096) {
+      await ack(ctx, envelope.id, "rejected", `invalid_${field}`);
+      return;
+    }
+    patch[field] = value;
+  }
+
+  const result = await settingsModel.updateIfVersion(ctx.userId, baseVersion, patch);
+  if (result.conflict) {
+    await ack(ctx, envelope.id, "rejected", "conflict");
+    await sendFrame(ctx, "settings.updated", {
+      ...result.doc,
+      version: result.version,
+    });
+    return;
+  }
+
+  await ack(ctx, envelope.id, "accepted");
+  await broadcastToUser(ctx.userId, "settings.updated", {
+    ...result.doc,
+    version: result.version,
   });
 }
 
@@ -228,12 +437,18 @@ async function handleMessage(ctx, raw) {
       return handleDeviceState(ctx, envelope);
     case "routine.list":
       return handleRoutineList(ctx, envelope);
+    case "routine.run_now":
+      return handleRoutineRunNow(ctx, envelope);
     case "mode.list":
       return handleModeList(ctx, envelope);
     case "users.list":
       return handleUsersList(ctx, envelope);
     case "memory.read":
       return handleMemoryRead(ctx, envelope);
+    case "memory.save":
+      return handleMemorySave(ctx, envelope);
+    case "settings.update":
+      return handleSettingsUpdate(ctx, envelope);
     default:
       await ack(ctx, envelope.id, "rejected", "unsupported_type");
       await sendError(

@@ -10,6 +10,7 @@ const authRoutes = require("./routes/authRoutes");
 const adminAuthRoutes = require("./routes/adminAuthRoutes");
 const authController = require("./controllers/userControllers/authController");
 const { attachGateway } = require("./gateway/server");
+const routineScheduler = require("./services/routineScheduler");
 
 function createApp() {
   const app = express();
@@ -62,9 +63,13 @@ function start(port = process.env.PORT || 3000) {
   const app = createApp();
   const httpServer = http.createServer(app);
   attachGateway(httpServer);
+  httpServer.on("close", () => routineScheduler.stop());
 
   return new Promise((resolve) => {
-    httpServer.listen(port, () => resolve({ app, httpServer }));
+    httpServer.listen(port, () => {
+      routineScheduler.start();
+      resolve({ app, httpServer });
+    });
   });
 }
 
