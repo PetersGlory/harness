@@ -26,6 +26,34 @@ async function ensureUser({ tenantId, email, password, displayName, role }) {
   return { id, tenant_id: tenantId, email, display_name: displayName, role };
 }
 
+async function ensureMode(tenantId, name, description, triggers) {
+  const rows = await query(
+    "SELECT * FROM modes WHERE tenant_id = ? AND name = ? LIMIT 1",
+    [tenantId, name]
+  );
+  if (rows[0]) return rows[0];
+  const id = uuid();
+  await query(
+    "INSERT INTO modes (id, tenant_id, name, description, triggers_json) VALUES (?, ?, ?, ?, ?)",
+    [id, tenantId, name, description, JSON.stringify(triggers || [])]
+  );
+  return { id, name };
+}
+
+async function ensurePolicy(tenantId) {
+  const rows = await query(
+    "SELECT * FROM policies WHERE tenant_id = ? ORDER BY version ASC LIMIT 1",
+    [tenantId]
+  );
+  if (rows[0]) return rows[0];
+  const id = uuid();
+  await query(
+    "INSERT INTO policies (id, tenant_id, version, document_json, status) VALUES (?, ?, 1, ?, 'draft')",
+    [id, tenantId, JSON.stringify({})]
+  );
+  return { id, version: 1 };
+}
+
 async function run() {
   const tenant = await ensureTenant(process.env.SEED_TENANT_NAME || "Default Tenant");
 
@@ -45,9 +73,14 @@ async function run() {
     role: "member",
   });
 
+  await ensureMode(tenant.id, "Ask", "Answer questions without taking actions", ["question"]);
+  await ensureMode(tenant.id, "Act", "Plan and perform desktop actions", ["do", "run"]);
+  const policy = await ensurePolicy(tenant.id);
+
   console.log("seeded tenant", tenant.id);
   console.log("seeded admin", admin.email);
   console.log("seeded user", user.email);
+  console.log("seeded default policy", policy.id);
   await pool.end();
 }
 

@@ -1,8 +1,11 @@
-function rateLimit({ windowMs = 60000, max = 60 } = {}) {
+function rateLimit({ windowMs = 60000, max = 60, keyGenerator } = {}) {
   const hits = new Map();
+  const makeKey =
+    keyGenerator ||
+    ((req) => `${req.ip}:${req.path}`);
 
   return function rateLimiter(req, res, next) {
-    const key = `${req.ip}:${req.path}`;
+    const key = makeKey(req);
     const now = Date.now();
     const entry = hits.get(key);
 
@@ -22,4 +25,9 @@ function rateLimit({ windowMs = 60000, max = 60 } = {}) {
   };
 }
 
-module.exports = { rateLimit };
+function emailKey(req) {
+  const email = req.body && typeof req.body.email === "string" ? req.body.email.trim().toLowerCase() : "";
+  return `email:${req.path}:${email || "anonymous"}`;
+}
+
+module.exports = { rateLimit, emailKey };

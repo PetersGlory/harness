@@ -1,14 +1,13 @@
 const test = require("node:test");
 const assert = require("node:assert");
-const fs = require("fs");
 const http = require("http");
-const path = require("path");
 const { WebSocket } = require("ws");
 
 require("dotenv").config();
 
 const { pool, query } = require("../utils/db");
 const { hashPassword, uuid } = require("../utils/security");
+const { migrate } = require("../db/migrate");
 
 function collector(ws) {
   const frames = [];
@@ -68,18 +67,7 @@ async function post(base, route, body, headers = {}) {
 }
 
 async function bootstrapSchema() {
-  const sql = fs.readFileSync(
-    path.join(__dirname, "..", "db", "migrations", "001_init.sql"),
-    "utf8"
-  );
-  const statements = sql
-    .split(/;\s*(?:\r?\n|$)/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-  for (const statement of statements) await query(statement);
-  await query(
-    "CREATE TABLE IF NOT EXISTS schema_migrations (name VARCHAR(255) PRIMARY KEY, applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"
-  );
+  await migrate({ closePool: false });
 }
 
 test("server wiring and 4401 rejection", { timeout: 15000 }, async () => {

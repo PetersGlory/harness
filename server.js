@@ -8,9 +8,11 @@ const cors = require("cors");
 const healthRoutes = require("./routes/healthRoutes");
 const authRoutes = require("./routes/authRoutes");
 const adminAuthRoutes = require("./routes/adminAuthRoutes");
+const adminRoutes = require("./routes/adminRoutes");
 const authController = require("./controllers/userControllers/authController");
 const { attachGateway } = require("./gateway/server");
 const routineScheduler = require("./services/routineScheduler");
+const { verifyAccess } = require("./utils/jwt");
 
 function createApp() {
   const app = express();
@@ -20,6 +22,16 @@ function createApp() {
 
   app.post("/api/chat", async (req, res) => {
     try {
+      if (process.env.CHAT_REQUIRE_AUTH === "true") {
+        const header = req.headers.authorization || "";
+        const token = header.startsWith("Bearer ") ? header.slice(7) : "";
+        try {
+          req.auth = verifyAccess(token);
+        } catch {
+          return res.status(401).json({ error: "Unauthorized" });
+        }
+      }
+
       const { message, system } = req.body;
       if (!message || typeof message !== "string") {
         return res.status(400).json({ error: "Message is required" });
@@ -55,6 +67,7 @@ function createApp() {
   app.use("/auth", authRoutes);
   app.post("/v1/support/exchange", authController.supportExchange);
   app.use("/v1/admin/auth", adminAuthRoutes);
+  app.use("/v1/admin", adminRoutes);
 
   return app;
 }

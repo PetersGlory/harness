@@ -60,11 +60,11 @@ async function runRoutine(routine, runId) {
     }
 
     await chatModel.updateMessageText(assistantId, full);
+    await routineModel.setRunStatus(runId, "done", { completedAt: Date.now() });
     await broadcastToUser(routine.user_id, "agent.message.done", {
       conversationId: conversation.id,
       messageId: assistantId,
     });
-    await routineModel.setRunStatus(runId, "done", { completedAt: Date.now() });
     return { ok: true };
   } catch (err) {
     await routineModel.setRunStatus(runId, "failed", {

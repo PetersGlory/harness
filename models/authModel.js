@@ -17,11 +17,37 @@ async function updateUserPassword(userId, passwordHash) {
   ]);
 }
 
-async function createAuthCode({ id, userId, kind, codeHash, redirectUri, expiresAt }) {
+async function createAuthCode({
+  id,
+  userId,
+  kind,
+  codeHash,
+  redirectUri,
+  expiresAt,
+  codeChallenge,
+  codeChallengeMethod,
+}) {
   await query(
-    "INSERT INTO auth_codes (id, user_id, kind, code_hash, redirect_uri, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
-    [id, userId, kind, codeHash, redirectUri, expiresAt]
+    "INSERT INTO auth_codes (id, user_id, kind, code_hash, redirect_uri, expires_at, code_challenge, code_challenge_method) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    [
+      id,
+      userId,
+      kind,
+      codeHash,
+      redirectUri,
+      expiresAt,
+      codeChallenge || null,
+      codeChallengeMethod || null,
+    ]
   );
+}
+
+async function findAuthCode(codeHash) {
+  const rows = await query(
+    "SELECT * FROM auth_codes WHERE code_hash = ? AND used_at IS NULL AND expires_at > NOW() LIMIT 1",
+    [codeHash]
+  );
+  return rows[0] || null;
 }
 
 function consumeAuthCode(codeHash) {
@@ -116,6 +142,7 @@ module.exports = {
   findUserById,
   updateUserPassword,
   createAuthCode,
+  findAuthCode,
   consumeAuthCode,
   createRefreshToken,
   consumeRefreshToken,

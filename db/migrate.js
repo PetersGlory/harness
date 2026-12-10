@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { pool } = require("../utils/db");
 
-async function run() {
+async function migrate({ closePool = true } = {}) {
   const dir = path.join(__dirname, "migrations");
   const files = fs
     .readdirSync(dir)
@@ -36,10 +36,14 @@ async function run() {
     console.log(`applied ${file}`);
   }
 
-  await pool.end();
+  if (closePool) await pool.end();
 }
 
-run().catch((err) => {
-  console.error("migration failed:", err.message);
-  process.exit(1);
-});
+if (require.main === module) {
+  migrate().catch((err) => {
+    console.error("migration failed:", err.message);
+    process.exit(1);
+  });
+}
+
+module.exports = { migrate };

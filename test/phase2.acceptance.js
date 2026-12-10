@@ -1,9 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert");
 const crypto = require("crypto");
-const fs = require("fs");
 const http = require("http");
-const path = require("path");
 const { WebSocket } = require("ws");
 
 require("dotenv").config();
@@ -12,6 +10,7 @@ process.env.ROUTINE_POLL_MS = process.env.ROUTINE_POLL_MS || "3600000";
 
 const { pool, query } = require("../utils/db");
 const { hashPassword, uuid } = require("../utils/security");
+const { migrate } = require("../db/migrate");
 const scheduler = require("../services/routineScheduler");
 
 const EMPTY_SHA256 = crypto.createHash("sha256").update("").digest("hex");
@@ -102,16 +101,7 @@ function send(ws, type, payload) {
 }
 
 async function bootstrapSchema() {
-  const dir = path.join(__dirname, "..", "db", "migrations");
-  const files = fs.readdirSync(dir).filter((f) => f.endsWith(".sql")).sort();
-  for (const file of files) {
-    const sql = fs.readFileSync(path.join(dir, file), "utf8");
-    const statements = sql
-      .split(/;\s*(?:\r?\n|$)/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    for (const statement of statements) await query(statement);
-  }
+  await migrate({ closePool: false });
 }
 
 test("phase 2 acceptance", { timeout: 60000 }, async (t) => {

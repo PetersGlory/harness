@@ -1,4 +1,5 @@
 const authModel = require("../../models/authModel");
+const sessionModel = require("../../models/sessionModel");
 const { issueTokenPair } = require("../../services/tokenService");
 const { verifyPassword, hashToken } = require("../../utils/security");
 const { signAccess, verifyAccess, accessTtl } = require("../../utils/jwt");
@@ -26,7 +27,7 @@ async function login(req, res) {
       return res.status(401).json({ error: "Invalid credentials" });
     }
 
-    const pair = await issueTokenPair(user, "admin");
+    const pair = await issueTokenPair(user, "admin", null, sessionModel.requestContext(req));
     await audit({
       tenantId: user.tenant_id,
       actorId: user.id,
@@ -57,7 +58,10 @@ async function refresh(req, res) {
       return res.status(401).json({ error: "Account is not permitted" });
     }
 
-    return res.json(await issueTokenPair(user, "admin", row.id));
+    await sessionModel.revokeByRefreshId(row.id);
+    return res.json(
+      await issueTokenPair(user, "admin", row.id, sessionModel.requestContext(req))
+    );
   } catch (err) {
     console.error("admin refresh failed", err);
     return res.status(500).json({ error: "Internal error" });
@@ -68,7 +72,9 @@ async function logout(req, res) {
   try {
     const { refreshToken } = req.body || {};
     if (isNonEmptyString(refreshToken)) {
-      await authModel.revokeRefreshByHash(hashToken(refreshToken), "admin");
+      const tokenHash = hashToken(refreshToken);
+      await authModel.revokeRefreshByHash(tokenHash, "admin");
+      await sessionModel.revokeByRefreshHash(tokenHash, "admin");
     }
     return res.json({ ok: true });
   } catch (err) {
@@ -116,6 +122,8 @@ async function stepUp(req, res) {
       tenantId: user.tenant_id,
       email: user.email,
       kind: "admin",
+      authTime: claims.authTime,
+      stepUpAt: Math.floor(Date.now() / 1000),
     });
     await audit({
       tenantId: user.tenant_id,

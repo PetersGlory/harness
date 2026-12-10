@@ -1,21 +1,37 @@
+const crypto = require("crypto");
 const authModel = require("../../models/authModel");
+const sessionModel = require("../../models/sessionModel");
 const { issueTokenPair } = require("../../services/tokenService");
 const { hashPassword, verifyPassword, randomCode, randomToken, hashToken, uuid } = require("../../utils/security");
-const { isAllowedRedirect, isNonEmptyString } = require("../../utils/validate");
+const { isAllowedRedirect, isNonEmptyString, isSupportedPkceMethod } = require("../../utils/validate");
 const { audit } = require("../../utils/audit");
 
 const AUTH_CODE_TTL = Number(process.env.AUTH_CODE_TTL_SEC || 60);
 const RESET_TTL_MIN = Number(process.env.PASSWORD_RESET_TTL_MIN || 30);
 const MIN_PASSWORD = 12;
 
+function verifyPkce(codeVerifier, challenge) {
+  if (typeof codeVerifier !== "string" || !codeVerifier) return false;
+  const computed = crypto.createHash("sha256").update(codeVerifier).digest("base64url");
+  return computed === challenge;
+}
+
 async function authorize(req, res) {
   try {
-    const { email, password, redirectUri } = req.body || {};
+    const { email, password, redirectUri, code_challenge, code_challenge_method } = req.body || {};
     if (!isNonEmptyString(email) || !isNonEmptyString(password)) {
       return res.status(400).json({ error: "email and password are required" });
     }
     if (!isAllowedRedirect(redirectUri)) {
       return res.status(400).json({ error: "redirectUri is not allowed" });
+    }
+    if (!isSupportedPkceMethod(code_challenge_method)) {
+      return res.status(400).json({ error: "Unsupported code_challenge_method" });
+    }
+    if (code_challenge !== undefined && code_challenge !== null) {
+      if (typeof code_challenge !== "string" || code_challenge.length < 43 || code_challenge.length > 128) {
+        return res.status(400).json({ error: "Invalid code_challenge" });
+      }
     }
 
     const user = await authModel.findUserByEmail(email);
@@ -37,6 +53,8 @@ async function authorize(req, res) {
       codeHash: hashToken(code),
       redirectUri,
       expiresAt: new Date(Date.now() + AUTH_CODE_TTL * 1000),
+      codeChallenge: code_challenge || null,
+      codeChallengeMethod: code_challenge ? code_challenge_method || "S256" : null,
     });
 
     await audit({
@@ -44,7 +62,7 @@ async function authorize(req, res) {
       actorId: user.id,
       action: "auth.authorize",
       target: user.email,
-      meta: { redirectUri },
+      meta: { redirectUri, pkce: Boolean(code_challenge) },
     });
 
     return res.json({ code });
@@ -56,12 +74,27 @@ async function authorize(req, res) {
 
 async function token(req, res) {
   try {
-    const { code } = req.body || {};
+    const { code, code_verifier } = req.body || {};
     if (!isNonEmptyString(code)) {
       return res.status(400).json({ error: "code is required" });
     }
 
-    const authCode = await authModel.consumeAuthCode(hashToken(code));
+    const codeHash = hashToken(code);
+    const pending = await authModel.findAuthCode(codeHash);
+    if (!pending) {
+      return res.status(401).json({ error: "Invalid or expired code" });
+    }
+
+    if (pending.code_challenge) {
+      if (!isNonEmptyString(code_verifier)) {
+        return res.status(400).json({ error: "code_verifier is required" });
+      }
+      if (!verifyPkce(code_verifier, pending.code_challenge)) {
+        return res.status(401).json({ error: "Invalid code_verifier" });
+      }
+    }
+
+    const authCode = await authModel.consumeAuthCode(codeHash);
     if (!authCode) {
       return res.status(401).json({ error: "Invalid or expired code" });
     }
@@ -71,7 +104,7 @@ async function token(req, res) {
       return res.status(401).json({ error: "Account is not active" });
     }
 
-    const pair = await issueTokenPair(user, "desktop");
+    const pair = await issueTokenPair(user, "desktop", null, sessionModel.requestContext(req));
     await audit({
       tenantId: user.tenant_id,
       actorId: user.id,
@@ -81,6 +114,37 @@ async function token(req, res) {
     return res.json(pair);
   } catch (err) {
     console.error("token failed", err);
+    return res.status(500).json({ error: "Internal error" });
+  }
+}
+
+async function login(req, res) {
+  try {
+    const { email, password } = req.body || {};
+    if (!isNonEmptyString(email) || !isNonEmptyString(password)) {
+      return res.status(400).json({ error: "email and password are required" });
+    }
+
+    const user = await authModel.findUserByEmail(email);
+    const valid =
+      user &&
+      user.status === "active" &&
+      (await verifyPassword(password, user.password_hash));
+    if (!valid) {
+      await audit({ action: "auth.login.failed", target: email });
+      return res.status(401).json({ error: "Invalid credentials" });
+    }
+
+    const pair = await issueTokenPair(user, "desktop", null, sessionModel.requestContext(req));
+    await audit({
+      tenantId: user.tenant_id,
+      actorId: user.id,
+      action: "auth.login",
+      target: user.email,
+    });
+    return res.json(pair);
+  } catch (err) {
+    console.error("login failed", err);
     return res.status(500).json({ error: "Internal error" });
   }
 }
@@ -102,7 +166,10 @@ async function refresh(req, res) {
       return res.status(401).json({ error: "Account is not active" });
     }
 
-    return res.json(await issueTokenPair(user, "desktop", row.id));
+    await sessionModel.revokeByRefreshId(row.id);
+    return res.json(
+      await issueTokenPair(user, "desktop", row.id, sessionModel.requestContext(req))
+    );
   } catch (err) {
     console.error("refresh failed", err);
     return res.status(500).json({ error: "Internal error" });
@@ -113,7 +180,9 @@ async function logout(req, res) {
   try {
     const { refreshToken } = req.body || {};
     if (isNonEmptyString(refreshToken)) {
-      await authModel.revokeRefreshByHash(hashToken(refreshToken), "desktop");
+      const tokenHash = hashToken(refreshToken);
+      await authModel.revokeRefreshByHash(tokenHash, "desktop");
+      await sessionModel.revokeByRefreshHash(tokenHash, "desktop");
     }
     return res.json({ ok: true });
   } catch (err) {
@@ -172,6 +241,7 @@ async function resetPassword(req, res) {
 
     await authModel.updateUserPassword(row.user_id, await hashPassword(password));
     await authModel.revokeAllUserRefresh(row.user_id);
+    await sessionModel.revokeAllForUser(row.user_id);
     await audit({
       actorId: row.user_id,
       action: "auth.reset_password",
@@ -201,7 +271,7 @@ async function supportExchange(req, res) {
       return res.status(401).json({ error: "Account is not active" });
     }
 
-    const pair = await issueTokenPair(user, "desktop");
+    const pair = await issueTokenPair(user, "desktop", null, sessionModel.requestContext(req));
     await audit({
       tenantId: user.tenant_id,
       actorId: row.actor_user_id,
@@ -218,6 +288,7 @@ async function supportExchange(req, res) {
 module.exports = {
   authorize,
   token,
+  login,
   refresh,
   logout,
   forgotPassword,
