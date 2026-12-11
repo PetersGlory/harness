@@ -1,0 +1,850 @@
+# Drop Backend Contract
+
+Status: living contract. This document is the source of truth for how the Drop
+desktop app and admin console integrate with the `harness` backend.
+
+- Backend: Node.js + Express 5 + MySQL, WebSocket gateway on the same HTTP server.
+- Audience: frontend developers for `desktop/` and `admin/`.
+- Rule: if this document and the backend disagree, treat it as a backend bug and
+  report it. Breaking changes should be recorded in the changelog at the bottom.
+
+Dates and versions below describe the current implementation.
+
+---
+
+## 1. Environments and transport
+
+| Item | Value |
+|---|---|
+| REST base | `https://<api-host>` (local dev: `http://127.0.0.1:3000`) |
+| WebSocket | `wss://<api-host>/desktop?token=<accessToken>` (local: `ws://127.0.0.1:3000/desktop?token=...`) |
+| Auth header | `Authorization: Bearer <accessToken>` |
+| JSON header | `Content-Type: application/json` |
+| Health | `GET /healthz` -> `{ "status": "ok" }` |
+
+`POST /api/chat` is the chat-only fallback and is separate from the gateway:
+
+```json
+// request
+{ "message": "string", "system": "optional string" }
+// 200
+{ "response": "string" }
+```
+
+It is non-streaming and unauthenticated unless `CHAT_REQUIRE_AUTH=true`.
+
+---
+
+## 2. Authentication and sessions
+
+### 2.1 Token pair
+
+Every successful desktop/admin login or refresh returns:
+
+```json
+{
+  "accessToken": "jwt",
+  "refreshToken": "opaque single-use token",
+  "expiresInSec": 900,
+  "tenantId": "uuid",
+  "userId": "uuid",
+  "email": "user@example.com"
+}
+```
+
+Rules:
+
+- Access tokens are JWTs; refresh tokens are opaque and stored hashed.
+- Refresh tokens are single-use and rotated on every `/auth/refresh`
+  and `/v1/admin/auth/refresh`.
+- Tokens are **kind-bound**: a desktop refresh token cannot refresh an admin
+  session and vice versa.
+- Access tokens carry `kind: "desktop" | "admin"`, `sub`, `tenantId`, `email`,
+  `authTime`, `stepUpAt`.
+- Do not decode or trust the JWT for authorization decisions; call the API.
+
+### 2.2 Desktop auth routes
+
+| Method | Path | Body | Success | Notes |
+|---|---|---|---|---|
+| POST | `/auth/authorize` | `{ email, password, redirectUri, code_challenge?, code_challenge_method? }` | `200 { code }` | Code TTL defaults to 60s, single use |
+| POST | `/auth/token` | `{ code, code_verifier? }` | `200` token pair | `code_verifier` required if the code used PKCE |
+| POST | `/auth/login` | `{ email, password }` | `200` token pair | Direct desktop login |
+| POST | `/auth/refresh` | `{ refreshToken }` | `200` token pair (rotated) | Old refresh token is revoked |
+| POST | `/auth/logout` | `{ refreshToken }` | `200 { ok: true }` | Idempotent |
+| POST | `/auth/forgot-password` | `{ email }` | `202 { ok: true }` | Always 202, no account enumeration |
+| POST | `/auth/reset-password` | `{ token, password }` | `200 { ok: true }` | Password min length 12; revokes all sessions |
+| POST | `/v1/support/exchange` | `{ handoffToken }` | `200` token pair | Support impersonation |
+
+Redirect allowlist for `/auth/authorize`:
+
+- `com.companion.desktop://auth/callback`
+- `http://localhost:<port>/...` and `http://127.0.0.1:<port>/...`
+- `https://localhost:<port>/...` and `https://127.0.0.1:<port>/...`
+
+Loopback redirects are rejected when the backend runs with
+`NODE_ENV=production`.
+
+PKCE:
+
+- Optional but strongly recommended. If `code_challenge` is present,
+  `code_challenge_method` must be `S256` (or omitted).
+- `code_challenge` length: 43-128 characters.
+- `/auth/token` requires `code_verifier` for PKCE codes. A wrong verifier
+  returns `401 { "error": "Invalid code_verifier" }` **without consuming the
+  code**, so the client may retry with the correct verifier.
+- Wrong signature: `401 { "error": "Invalid credentials" }`.
+
+Rate limiting (per process, in-memory):
+
+| Variable | Default | Scope |
+|---|---|---|
+| `AUTH_RATE_LIMIT` | 60 / 60s | per IP per auth path |
+| `AUTH_EMAIL_RATE_LIMIT` | 10 / 60s | per email per auth path |
+
+Rate-limited responses: `429` with `Retry-After` and
+`{ "error": "Too many requests" }`.
+
+### 2.3 Admin auth routes
+
+| Method | Path | Body | Success |
+|---|---|---|---|
+| POST | `/v1/admin/auth/login` | `{ email, password }` | token pair (`kind=admin`) |
+| POST | `/v1/admin/auth/refresh` | `{ refreshToken }` | token pair |
+| POST | `/v1/admin/auth/logout` | `{ refreshToken }` | `{ ok: true }` |
+| POST | `/v1/admin/auth/step-up` | `{ password }` (Bearer required) | `{ ok: true, accessToken, expiresInSec }` |
+
+Admin login only succeeds for users with role `admin` or `owner`.
+Missing/invalid credentials return `401 { "error": "Invalid credentials" }`.
+
+### 2.4 Step-up (sensitive admin actions)
+
+Sensitive endpoints require a fresh re-verification timestamp
+(`stepUpAt`, default window 5 minutes).
+
+Flow:
+
+1. Client calls a sensitive endpoint with its normal Bearer token.
+2. Backend returns `403`:
+
+   ```json
+   { "error": "step_up_required", "message": "Recent re-verification required" }
+   ```
+
+3. Client prompts for the password and calls
+   `POST /v1/admin/auth/step-up` with the current access token.
+4. Backend returns a new `accessToken` with `stepUpAt = now`.
+5. Client retries the original request with the new token.
+
+Step-up does **not** return a new refresh token, and refresh does **not** renew
+`stepUpAt`.
+
+---
+
+## 3. Desktop REST (agent)
+
+All routes require a Bearer access token for an active user.
+
+| Method | Path | Body / query | Success |
+|---|---|---|---|
+| POST | `/v1/agent/tasks` | `{ text?, tool?, mode?, conversationId? }` | `202` task |
+| GET | `/v1/agent/tasks/:taskId` | - | `200` task |
+| POST | `/v1/agent/tasks/:taskId/cancel` | - | `200 { ok: true }` |
+| POST | `/v1/agent/approvals/:approvalId` | `{ decision }` | `200 { ok: true }` |
+| GET | `/v1/agent/usage` | `?period=YYYY-MM-DD` | usage totals |
+| GET | `/v1/policies/effective` | `?subject=` | effective policy |
+
+`tool` shape:
+
+```json
+{ "name": "file.read", "params": { "path": "notes.md" } }
+```
+
+Create task rules:
+
+- `text` or `tool.name` is required; otherwise `400`.
+- `mode`: `"act"` (default) or `"ask"`.
+- If no tool intent is detected, the task is created and completed immediately
+  with detail `"No tools were requested."`.
+- Tool intent from `text` supports:
+  - `payload.tool`
+  - `@tool:file.read {"path":"notes.md"}`
+  - heuristic `read file notes.md`
+- Prefer `payload.tool` in production.
+
+Task object:
+
+```json
+{
+  "id": "uuid",
+  "userId": "uuid",
+  "conversationId": "uuid|null",
+  "status": "planning|awaiting_approval|running|waiting_for_pc|completed|failed|cancelled",
+  "title": "string",
+  "detail": "string|null",
+  "mode": "ask|act",
+  "createdAt": "ISO",
+  "updatedAt": "ISO"
+}
+```
+
+Approval decisions: `"approve_once"`, `"approve_for_task"`, `"deny"`.
+Invalid decision -> `400`; stale/consumed approval -> `404`.
+
+Cancel rules:
+
+- Terminal tasks -> `409`.
+- Unknown/foreign task -> `404`.
+- Cancelling resolves any pending approval/tool/device wait.
+
+Usage totals:
+
+```json
+{
+  "period": "YYYY-MM-DD or from..to",
+  "tokens": { "input": 0, "output": 0 },
+  "toolCalls": 0,
+  "desktopActions": 0,
+  "vmMinutes": 0
+}
+```
+
+Effective policy:
+
+```json
+{
+  "tenantId": "uuid",
+  "subject": "uuid (defaults to caller)",
+  "version": 3,
+  "policy": { "tools": { "allow": [], "approval": [], "deny": [] } }
+}
+```
+
+`policy` is `null` when no published policy exists.
+
+---
+
+## 4. Admin REST
+
+All routes are under `/v1/admin`. Every route requires an admin Bearer token.
+Non-owners are restricted to their own `tenantId`; owners may access any tenant.
+
+Sensitive routes are marked **step-up** and may return `403 step_up_required`.
+
+### 4.1 Tenants and integration
+
+| Method | Path | Response |
+|---|---|---|
+| GET | `/tenants` | array of `{ id, name, status, createdAt }` |
+| GET | `/tenants/:tenantId/integration/dsh` | `{ tenantId, provider: "dsh", configured: false, status }` |
+
+`GET /tenants` returns all tenants for owners, otherwise only the caller's tenant.
+
+### 4.2 Users
+
+| Method | Path | Query / body | Response |
+|---|---|---|---|
+| GET | `/tenants/:tenantId/users` | `limit` (max 500, default 100), `offset`, `search` | array of users |
+| GET | `/tenants/:tenantId/users/:userId` | - | `{ user, sessions, devices, tasks }` |
+| GET | `/tenants/:tenantId/users/export.csv` | - | CSV (up to 500 users) |
+| PATCH | `/tenants/:tenantId/users/:userId` | `{ displayName?, status?, role? }` **step-up** | user |
+
+User shape:
+
+```json
+{
+  "id": "uuid",
+  "tenantId": "uuid",
+  "email": "user@example.com",
+  "displayName": "string|null",
+  "status": "active|suspended",
+  "role": "owner|admin|member",
+  "createdAt": "ISO"
+}
+```
+
+- `status` must be `active` or `suspended`; `role` must be `owner`, `admin`,
+  or `member`; otherwise `400`.
+- Setting status to anything other than `active` revokes all sessions and
+  refresh tokens for that user.
+
+### 4.3 Sessions, tasks, activity
+
+| Method | Path | Query | Response |
+|---|---|---|---|
+| GET | `/tenants/:tenantId/sessions` | `limit` (max 500) | array of sessions |
+| GET | `/tenants/:tenantId/tasks` | `limit` (max 500) | array of tasks |
+
+Session shape:
+
+```json
+{
+  "id": "uuid",
+  "userId": "uuid",
+  "kind": "desktop|admin",
+  "deviceId": "uuid|null",
+  "ip": "string|null",
+  "userAgent": "string|null",
+  "createdAt": "ISO",
+  "lastSeen": "ISO|null",
+  "revokedAt": "ISO|null"
+}
+```
+
+Admin task shape matches the desktop task shape in section 3.
+
+### 4.4 Groups
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| GET | `/tenants/:tenantId/groups` | - | array of groups |
+| POST | `/tenants/:tenantId/groups` | `{ name, hostUserId?, memberPolicy? }` **step-up** | `201` group |
+| PATCH | `/tenants/:tenantId/groups/:groupId` | `{ name?, agentMuted?, memberPolicy? }` **step-up** | group |
+
+Group shape:
+
+```json
+{
+  "id": "uuid",
+  "tenantId": "uuid",
+  "name": "string",
+  "hostUserId": "uuid|null",
+  "agentMuted": false,
+  "memberPolicy": "invite",
+  "memberCount": 1,
+  "createdAt": "ISO"
+}
+```
+
+`hostUserId`, when provided, must belong to the same tenant (`400` otherwise).
+
+### 4.5 Modes
+
+| Method | Path | Response |
+|---|---|---|
+| GET | `/tenants/:tenantId/modes` | array of `{ id, name, description, triggers[] }` |
+| GET | `/tenants/:tenantId/modes/usage` | `{ total: 0, modes: [{ ...mode, usage: 0 }] }` |
+
+`modes/usage` is currently a placeholder; `usage` is always `0` until mode
+assignment tracking exists.
+
+### 4.6 Devices
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| GET | `/tenants/:tenantId/devices` | `limit` (max 500) | array of devices |
+| POST | `/tenants/:tenantId/devices/:deviceId/revoke` | - **step-up** | `{ ok: true }` |
+
+Device shape:
+
+```json
+{
+  "id": "uuid",
+  "userId": "uuid",
+  "name": "string|null",
+  "platform": "string|null",
+  "deviceKey": "string|null",
+  "state": "awake|locked|sleeping|offline",
+  "email": "string",
+  "displayName": "string|null",
+  "lastSeen": "ISO|null",
+  "revokedAt": "ISO|null",
+  "createdAt": "ISO"
+}
+```
+
+### 4.7 Enrollment tokens
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| GET | `/tenants/:tenantId/enrollment` | - | array of enrollment metadata |
+| POST | `/tenants/:tenantId/enrollment` | `{ expiresInDays? }` **step-up** | `201 { id, token, expiresAt }` |
+| POST | `/tenants/:tenantId/enrollment/:enrollmentId/revoke` | - **step-up** | `{ ok: true }` |
+
+- The raw `token` is returned **once** from POST and never listed again.
+- Enrollment metadata shape: `{ id, createdBy, expiresAt, usedAt, createdAt }`.
+- `usedAt` is set when the token is revoked or consumed.
+- There is currently **no public consume endpoint**; desktop device enrollment
+  is not implemented yet.
+
+### 4.8 Policies
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| GET | `/tenants/:tenantId/policies` | - | array of policy versions |
+| GET | `/tenants/:tenantId/policies/:policyId` | - | policy |
+| POST | `/tenants/:tenantId/policies` | `{ document? }` **step-up** | `201` draft policy |
+| POST | `/tenants/:tenantId/policies/:policyId/publish` | - **step-up** | published policy |
+| GET | `/tenants/:tenantId/policy/effective` | `?subject=` | `{ subject, policy }` |
+
+Policy shape:
+
+```json
+{
+  "id": "uuid",
+  "tenantId": "uuid",
+  "version": 1,
+  "document": { "tools": { "allow": [], "approval": [], "deny": [] } },
+  "status": "draft|published",
+  "publishedAt": "ISO|null",
+  "createdAt": "ISO"
+}
+```
+
+Publishing an already-published policy returns `409`.
+
+Policy document forms accepted by the gateway:
+
+```json
+{ "tools": { "allow": ["system.info"], "approval": ["file.read"], "deny": [] } }
+```
+
+Legacy array form is accepted but treats non-low-risk tools as requiring
+approval:
+
+```json
+{ "tools": ["system.info", "file.read"] }
+```
+
+`subject` is accepted but currently ignored: the effective policy is
+tenant-wide. There is no layered policy merge yet.
+
+### 4.9 Audit
+
+| Method | Path | Query | Response |
+|---|---|---|---|
+| GET | `/tenants/:tenantId/audit` | `limit` (max 500, default 100), `after`, `action` | array of audit entries |
+| GET | `/tenants/:tenantId/audit/verify` | - | integrity result |
+| GET | `/tenants/:tenantId/audit/export.csv` | `limit` (max 10000), `action` | CSV |
+
+Audit entry:
+
+```json
+{
+  "id": 123,
+  "tenantId": "uuid|null",
+  "actorId": "uuid|null",
+  "action": "admin.login",
+  "target": "user@example.com",
+  "at": "ISO",
+  "meta": { "key": "value" }
+}
+```
+
+Pagination is keyset-based: when a page is full, the response includes header
+`X-Next-Cursor: <last id>`; pass it back as `after`.
+
+Integrity result:
+
+```json
+{ "ok": true, "checked": 42, "skipped": 0, "head": "sha256" }
+```
+
+On failure:
+
+```json
+{ "ok": false, "checked": 10, "skipped": 0, "brokenAt": 123, "reason": "prev_mismatch|hash_mismatch" }
+```
+
+Legacy rows with a null hash are skipped.
+
+### 4.10 Usage
+
+| Method | Path | Query | Response |
+|---|---|---|---|
+| GET | `/tenants/:tenantId/usage` | `from`, `to`, `userId?` | usage totals |
+| GET | `/tenants/:tenantId/usage/series` | `from`, `to`, `userId?` | `{ from, to, points[] }` |
+| GET | `/tenants/:tenantId/usage/export.csv` | `from`, `to` | CSV |
+
+Dates use `YYYY-MM-DD`; default `from`/`to` is today (UTC).
+
+Series point shape:
+
+```json
+{ "period": "YYYY-MM-DD", "kind": "tokens.input", "amount": 123 }
+```
+
+`bucketSec` is not implemented.
+
+### 4.11 CSV exports
+
+Responses set:
+
+```text
+Content-Type: text/csv; charset=utf-8
+Content-Disposition: attachment; filename="<name>.csv"
+```
+
+Rows are CRLF, quoted when needed. There is no streaming; exports are capped.
+
+---
+
+## 5. WebSocket gateway
+
+Endpoint: `<ws-base>/desktop?token=<accessToken>`
+
+- Missing/expired/invalid token: connection closes with code **4401**.
+- The client should refresh the access token silently once, then reconnect.
+- Repeated failure should return the user to login.
+
+### 5.1 Envelope
+
+Client and server use the same envelope:
+
+```json
+{
+  "v": "1",
+  "channel": "desktop",
+  "id": "uuid",
+  "seq": 0,
+  "ts": 1730000000000,
+  "type": "user.message",
+  "payload": {},
+  "signature": ""
+}
+```
+
+- Clients set `id` to a fresh UUID and may send `seq: 0`.
+- The server sets `seq` on outgoing frames.
+- `seq` is monotonic per **user event stream**, not per connection.
+- Outgoing frames are persisted to support replay.
+- `signature` is currently always empty and not verified.
+
+### 5.2 Resume
+
+Send:
+
+```json
+{ "type": "session.resume", "payload": { "lastSeq": 123 } }
+```
+
+The server replays persisted events with `seq > lastSeq` for that user, then
+returns an `ack`.
+
+### 5.3 acks and errors
+
+Every mutating frame should be acked:
+
+```json
+{ "type": "ack", "payload": { "refId": "<client envelope id>", "status": "accepted|duplicate|rejected", "detail": "optional" } }
+```
+
+Protocol/server errors:
+
+```json
+{ "type": "error", "payload": { "code": "string", "message": "string", "retryable": true } }
+```
+
+### 5.4 On connect
+
+The server immediately pushes:
+
+- `settings.updated` with the current settings document.
+
+The desktop app sends (same as section 3.2 of `needed_from_backend.md`):
+
+```text
+routine.list
+mode.list
+users.list
+memory.read { file: "memory.md" }
+memory.read { file: "agent.md" }
+memory.read { file: "documents/manifest.json" }
+device.state { state: "awake" }
+```
+
+### 5.5 Client -> server frames (implemented)
+
+| Type | Payload | Notes |
+|---|---|---|
+| `session.resume` | `{ lastSeq }` | Replays missed events |
+| `user.message` | `{ clientMsgId?, conversationId?, text, mode?: "ask"\|"act", tool?, attachments?, skillIds? }` | `attachments`/`skillIds` are not processed yet |
+| `user.cancel` | `{ reason? }` | Aborts streams and cancels active tasks |
+| `device.state` | `{ state, name?, platform? }` | Also resumes `waiting_for_pc` tasks |
+| `routine.list` | `{ requestId? }` | Replies `routine.state` |
+| `routine.run_now` | `{ routineId, missedRunId?, groupId? }` | Groups not supported |
+| `mode.list` | `{ requestId? }` | Replies `mode.state` |
+| `users.list` | `{ requestId? }` | Replies current user only |
+| `memory.read` | `{ file, requestId? }` | Replies `memory.state` |
+| `memory.save` | `{ file, content, baseSha256, requestId? }` | Conflict -> `rejected` `"conflict"` |
+| `settings.update` | `{ baseVersion, ...fields }` | Fields: `agentName,tone,avatar,voice,language,theme,username,photo` |
+| `task.request` | `{ text, mode?, title?, conversationId?, tool? }` | Creates a task and replies `task.accepted` |
+| `task.cancel` | `{ taskId }` | Cancels an active task |
+| `approval.decision` | `{ approvalId?, requestId?, decision }` | `decision`: `approve_once`, `approve_for_task`, `deny` |
+| `tool.result` | `{ callId, taskId?, status: "ok"\|"error", result?, error? }` | Reply to `tool.invoke` |
+
+Not implemented yet (server returns `ack rejected "unsupported_type"` and an
+`error` frame):
+
+- `attachment.upload`
+- `group.create`, `group.add_member`, `group.remove_member`, `group.set_admin`,
+  `group.sync`, `group.open`, `group.message`, `group.routine.*`
+- `voice.session.start`, `voice.audio`, `voice.session.end`
+
+### 5.6 Server -> client frames (implemented)
+
+| Type | Payload |
+|---|---|
+| `ack` | `{ refId, status, detail? }` |
+| `error` | `{ code, message, retryable }` |
+| `settings.updated` | `{ ...settings, version }` |
+| `routine.state` | `{ routines: [{ id, name, intervalMs, nextRunAt, paused }], missed: [{ routineId, runId, name, scheduledFor }] }` |
+| `mode.state` | `{ modes: [{ id, name, description, triggers[] }] }` |
+| `users.state` | `{ requestId?, users: [{ userId, displayName, email }] }` |
+| `memory.state` | `{ file, content, sha256, version }` |
+| `agent.message.delta` | `{ conversationId, messageId, text }` |
+| `agent.message.done` | `{ conversationId, messageId }` |
+| `task.accepted` | `{ taskId, status }` |
+| `task.status` | `{ taskId, status, title, detail? }` |
+| `agent.plan.update` | `{ steps: [{ index, text, status: "pending"\|"active"\|"done"\|"failed"\|"skipped" }] }` |
+| `approval.request` | `{ requestId, taskId, tool, summary, params: [{ key, value }], risk, expiresAt, requiresLocalConfirm }` |
+| `task.waiting_for_pc` | `{ taskId, reason, blockedTool }` |
+| `tool.call` | `{ callId, taskId, tool, phase: "started"\|"finished", durationMs?, argsSummary?, result?: { status } }` |
+| `tool.invoke` | `{ callId, taskId, tool, params }` |
+| `usage.update` | `{ period, tokens: { input, output }, toolCalls, desktopActions, vmMinutes }` |
+
+Not emitted yet: `agent.thinking.delta`, `subagent`, `artifact.created`,
+`companion.cancel`, `companion.revoke`, `policy.update`, `group.*`, `voice.*`,
+`instance.state`.
+
+### 5.7 Ask flow
+
+1. Client sends `user.message` with `mode: "ask"`.
+2. Server acks `accepted` and streams `agent.message.delta` frames.
+3. Server sends `agent.message.done`.
+4. Cancelling: client sends `user.cancel`; server aborts the stream.
+
+### 5.8 Act flow, approvals, tools
+
+1. Client sends `user.message` with `mode: "act"` (or `task.request`).
+2. Server creates a task and emits `task.status` (`planning`).
+3. If the message has no tool intent, the server streams a normal chat reply,
+   then marks the task `completed`.
+4. If a tool is requested:
+   - The server evaluates the effective policy.
+   - Denied tool -> `task.status` `failed`, detail `policy_denied:<reason>`.
+   - Approval required -> `task.status` `awaiting_approval` and
+     `approval.request`.
+5. Client sends `approval.decision` (or `POST /v1/agent/approvals/:id`).
+   - `deny` -> `task.status` `failed`, detail `approval_deny`.
+   - Timeout (default 60s) -> `failed`, detail `approval_timeout`.
+   - `approve_once` / `approve_for_task` -> execution proceeds.
+6. Desktop tools:
+   - Server emits `tool.invoke`.
+   - Desktop executes and sends `tool.result` with the same `callId`.
+   - If no desktop is online/awake, server emits `task.waiting_for_pc` and sets
+     status `waiting_for_pc`. It resumes when `device.state` reports `awake`
+     or the desktop reconnects.
+   - Tool timeout (default 120s) -> `task.status` `failed`, detail
+     `tool_timeout`.
+7. Server emits `tool.call` `started` and `finished`, then `usage.update`,
+   then `task.status` `completed` or `failed`.
+
+Tool registry (current):
+
+| Tool | Risk | Executed by | Approval |
+|---|---|---|---|
+| `system.info` | low | backend | no |
+| `file.read` | medium | desktop | yes |
+| `file.write` | high | desktop | yes |
+| `system.notify` | low | desktop | no |
+
+Task statuses:
+
+```text
+planning -> awaiting_approval -> running -> completed
+          \-> waiting_for_pc ------------/
+          \-> failed
+          \-> cancelled
+```
+
+Task detail strings the frontend may see:
+
+```text
+approval_requested
+approval_deny
+approval_timeout
+policy_denied:unknown_tool
+policy_denied:denied_by_policy
+tool_timeout
+tool_failed
+cancelled
+Completed N tool call(s).
+No tools were requested.
+```
+
+`task.request` with no detectable tool completes with
+`Completed 0 tool call(s).`; `user.message` with `mode: "act"` and no tool
+intent falls back to the streaming chat path.
+
+---
+
+## 6. enums and error dictionary
+
+Task status: `planning`, `awaiting_approval`, `running`, `waiting_for_pc`,
+`completed`, `failed`, `cancelled`.
+
+Approval decision: `approve_once`, `approve_for_task`, `deny`.
+
+Session kind: `desktop`, `admin`.
+
+Common REST errors:
+
+| Status | Body | Meaning |
+|---|---|---|
+| 400 | `{ "error": "..." }` | Validation failed |
+| 401 | `{ "error": "..." }` | Missing/invalid token or credentials |
+| 403 | `{ "error": "..." }` | Wrong role/kind/tenant |
+| 403 | `{ "error": "step_up_required", "message": "..." }` | Re-verify and retry |
+| 404 | `{ "error": "..." }` | Resource not found or not owned |
+| 409 | `{ "error": "..." }` | Already published / already finished |
+| 429 | `{ "error": "Too many requests" }` | Rate limited; check `Retry-After` |
+| 500 | `{ "error": "Internal error" }` | Server error |
+
+WebSocket close code: `4401` (unauthorized; refresh and reconnect).
+
+---
+
+## 7. Admin path compatibility matrix
+
+`Drop Backend Requirements.md` describes several target paths. Current backend
+paths are below. Frontend should use the current paths until aliases are added.
+
+| Target (Drop spec) | Current backend | Status |
+|---|---|---|
+| `POST .../policy/drafts` | `POST .../policies` | Path differs |
+| `POST .../policy/:id/publish` | `POST .../policies/:policyId/publish` | Path differs |
+| `POST .../enrollment-tokens` | `POST .../enrollment` | Path differs |
+| `PATCH .../users/:id/status` | `PATCH .../users/:userId` | Body-based |
+| `POST .../users` | - | Not implemented |
+| `POST .../users/import` | - | Not implemented |
+| `POST .../users/:id/support-login` | - | Not implemented |
+| `GET/POST/PATCH/DELETE .../modes*` | `GET .../modes`, `GET .../modes/usage` | CRUD not implemented |
+| `GET .../integrity` | `GET .../audit/verify` | Different scope/name |
+| `GET .../usage/series?bucketSec=` | `GET .../usage/series` | `bucketSec` ignored |
+| `GET .../policy/effective?subject=` | same | `subject` ignored |
+
+---
+
+## 8. Known gaps / roadmap
+
+Not implemented yet:
+
+- Groups over WebSocket (`group.*`) and group routines.
+- Voice (`voice.*`, STT/TTS).
+- Attachments (`attachment.upload`).
+- Admin modes create/update/delete.
+- Admin user create/import/support-login.
+- Enrollment token consumption / device registration.
+- Layered policy merge (`subject` layers), policy signatures, and
+  `policy.update` push to desktops.
+- Token accounting for LLM usage (`tokens.input`/`tokens.output` remain 0
+  unless written by another path).
+- Mode usage statistics (`modes/usage` placeholder).
+- Per-tenant quotas and distributed rate limiting.
+- WebSocket connect verifies the JWT only; it does not re-check user status or
+  session revocation after the token was issued.
+- Task-creation idempotency keys.
+- Structured logging/request IDs and graceful shutdown.
+- Chat `/api/chat` timeout and streaming.
+- Email delivery; in development the reset token is logged to the server
+  console.
+
+---
+
+## 9. Frontend integration checklist
+
+Auth
+
+- [ ] Store the token pair in the platform credential store.
+- [ ] Refresh before/after expiry; handle refresh rotation.
+- [ ] Handle `4401` by refreshing once and reconnecting.
+- [ ] Send PKCE `S256` challenge/verifier if using the browser auth flow.
+
+WebSocket
+
+- [ ] Send the on-connect frames from section 5.4.
+- [ ] Handle `ack` and `error` frames.
+- [ ] Track last `seq` and send `session.resume` after reconnect.
+- [ ] Implement ask streaming (`agent.message.delta`/`done`).
+- [ ] Implement Act approvals and `tool.invoke` -> `tool.result`.
+- [ ] Render `task.status`, `task.waiting_for_pc`, `tool.call`, `usage.update`.
+
+Admin
+
+- [ ] Treat list endpoints as JSON arrays (not `{ items }`).
+- [ ] Read `X-Next-Cursor` for audit pagination.
+- [ ] Handle `403 step_up_required` by prompting and retrying.
+- [ ] Use camelCase fields as documented.
+- [ ] Fetch CSV exports as blobs and respect `Content-Disposition`.
+
+Smoke sequence
+
+1. `POST /auth/login` -> token pair.
+2. Open `/desktop?token=...`.
+3. Send `device.state { state: "awake" }`.
+4. Send `user.message` ask -> deltas -> done.
+5. Send `user.message` act with a tool -> approval -> decision -> tool result
+   -> completed.
+6. `GET /v1/agent/usage` -> non-zero tool calls.
+7. Admin login -> `GET /v1/admin/tenants` -> `GET .../users` ->
+   `GET .../audit/verify`.
+
+---
+
+## 10. Backend configuration reference
+
+Only variable names and defaults are listed here; never commit real secrets.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `PORT` | `3000` | HTTP/WS port |
+| `NODE_ENV` | `development` | Enables dev-only behavior |
+| `DB_HOST` / `DB_PORT` | `127.0.0.1` / `3306` | MySQL |
+| `DB_USER` / `DB_PASSWORD` | `root` / empty | MySQL auth |
+| `DB_NAME` | `harness` | Database |
+| `DB_POOL_SIZE` | `10` | Pool size |
+| `ACCESS_TOKEN_SECRET` | dev fallback | JWT signing |
+| `ACCESS_TTL_SEC` | `900` | Access token TTL |
+| `REFRESH_TOKEN_PEPPER` | dev fallback | Refresh token hashing |
+| `REFRESH_TTL_DAYS` | `30` | Refresh token TTL |
+| `AUTH_CODE_TTL_SEC` | `60` | Auth code TTL |
+| `PASSWORD_RESET_TTL_MIN` | `30` | Reset token TTL |
+| `BCRYPT_ROUNDS` | `10` | Password hashing cost |
+| `AUTH_RATE_LIMIT` | `60` | Per-IP auth rate limit / 60s |
+| `AUTH_EMAIL_RATE_LIMIT` | `10` | Per-email auth rate limit / 60s |
+| `ALLOWED_ORIGINS` | unset | Comma-separated CORS origins |
+| `CHAT_REQUIRE_AUTH` | `false` | Require Bearer on `/api/chat` |
+| `OLLAMA_API_URL` | `http://localhost:11434/api/chat` | LLM endpoint |
+| `OLLAMA_MODEL` | `qwen3:8b` | LLM model |
+| `MEMORY_MAX_FILE_BYTES` | `1048576` | Memory file quota |
+| `MEMORY_MAX_TOTAL_BYTES` | `10485760` | Memory total quota |
+| `SETTINGS_PHOTO_MAX_BYTES` | `524288` | Profile photo quota |
+| `APPROVAL_TTL_MS` | `60000` | Approval timeout |
+| `TOOL_TTL_MS` | `120000` | Desktop tool timeout |
+| `ROUTINE_POLL_MS` | scheduler default | Routine poll interval |
+
+Operational commands:
+
+```text
+npm run migrate   # apply SQL migrations
+npm run seed      # seed tenant/admin/default modes/policy draft
+npm test          # run all acceptance tests
+npm start         # start HTTP + WebSocket server
+```
+
+---
+
+## 11. Change policy
+
+- Additive fields and new optional frames are non-breaking.
+- Renaming/removing fields or changing status values is breaking: bump the
+  contract version below and note it for both frontends.
+- Backend integration tests under `test/*.acceptance.js` are the executable
+  source of truth when this document is ambiguous.
+
+Changelog:
+
+| Date | Change |
+|---|---|
+| 2026-12-10 | Initial contract: auth, admin read/write, agent tasks, WS tasks/approvals/tools, usage, audit |
