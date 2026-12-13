@@ -178,11 +178,31 @@ test("phase 1 acceptance", { timeout: 40000 }, async (t) => {
 
     const done = await c1.waitFor((f) => f.type === "agent.message.done");
     assert.strictEqual(done.payload.conversationId, conversationId);
-    const deltas = c1.frames
-      .filter((f) => f.type === "agent.message.delta")
-      .map((f) => f.payload.text)
-      .join("");
+    assert.ok(typeof done.payload.ts === "number");
+    const deltaFrames = c1.frames.filter((f) => f.type === "agent.message.delta");
+    const deltas = deltaFrames.map((f) => f.payload.text).join("");
     assert.strictEqual(deltas, "Hello world");
+    assert.ok(deltaFrames.every((f) => f.payload.ts === done.payload.ts));
+
+    ws.send(
+      JSON.stringify({
+        v: "1",
+        channel: "desktop",
+        id: uuid(),
+        seq: 0,
+        ts: Date.now(),
+        type: "conversation.history",
+        payload: { conversationId },
+        signature: "",
+      })
+    );
+    const history = await c1.waitFor(
+      (f) => f.type === "conversation.history" && f.payload.conversationId === conversationId
+    );
+    const assistantHistory = history.payload.messages.filter((m) => m.role === "assistant");
+    assert.strictEqual(assistantHistory.length, 1);
+    assert.strictEqual(assistantHistory[0].text, "Hello world");
+    assert.strictEqual(assistantHistory[0].ts, done.payload.ts);
 
     const lastSeq = done.seq;
     ws.close();

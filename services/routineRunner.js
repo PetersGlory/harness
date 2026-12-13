@@ -37,7 +37,7 @@ async function runRoutine(routine, runId) {
     });
 
     const assistantId = uuid();
-    await chatModel.addMessage({
+    const assistant = await chatModel.addMessage({
       id: assistantId,
       conversationId: conversation.id,
       role: "assistant",
@@ -45,6 +45,7 @@ async function runRoutine(routine, runId) {
       senderId: null,
       clientMsgId: null,
     });
+    const messageTs = assistant.createdAt;
 
     let full = "";
     for await (const delta of streamChat({
@@ -54,16 +55,18 @@ async function runRoutine(routine, runId) {
       full += delta;
       await broadcastToUser(routine.user_id, "agent.message.delta", {
         conversationId: conversation.id,
-        messageId: assistantId,
+        messageId: assistant.id,
         text: delta,
+        ts: messageTs,
       });
     }
 
-    await chatModel.updateMessageText(assistantId, full);
+    await chatModel.updateMessageText(assistant.id, full);
     await routineModel.setRunStatus(runId, "done", { completedAt: Date.now() });
     await broadcastToUser(routine.user_id, "agent.message.done", {
       conversationId: conversation.id,
-      messageId: assistantId,
+      messageId: assistant.id,
+      ts: messageTs,
     });
     return { ok: true };
   } catch (err) {

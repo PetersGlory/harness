@@ -16,6 +16,11 @@ const { attachGateway } = require("./gateway/server");
 const routineScheduler = require("./services/routineScheduler");
 const { verifyAccess } = require("./utils/jwt");
 
+const OLLAMA_URL = process.env.OLLAMA_API_URL || "http://127.0.0.1:11434/api/chat";
+const OLLAMA_MODEL = process.env.OLLAMA_MODEL || "qwen3:8b";
+const OLLAMA_NUM_CTX = Number(process.env.OLLAMA_NUM_CTX) || 4096;
+const OLLAMA_TIMEOUT_MS = Number(process.env.OLLAMA_TIMEOUT_MS) || 240000;
+
 function createApp() {
   const app = express();
 
@@ -34,33 +39,40 @@ function createApp() {
         }
       }
 
-      const { message, system } = req.body;
+      const { message, system } = req.body || {};
       if (!message || typeof message !== "string") {
         return res.status(400).json({ error: "Message is required" });
       }
 
       const messages = [];
-      if (system) messages.push({ role: "system", content: system });
+      if (system && typeof system === "string") {
+        messages.push({ role: "system", content: system });
+      }
       messages.push({ role: "user", content: message });
 
-      const r = await fetch(process.env.OLLAMA_API_URL, {
+      const r = await fetch(OLLAMA_URL, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: AbortSignal.timeout(OLLAMA_TIMEOUT_MS),
         body: JSON.stringify({
-          model: process.env.OLLAMA_MODEL || "qwen3:8b",
+          model: OLLAMA_MODEL,
           messages,
           stream: false,
           think: false,
-          options: { num_ctx: 16384, temperature: 0.2 },
+          keep_alive: "30m",
+          options: { num_ctx: OLLAMA_NUM_CTX, temperature: 0.2 },
         }),
       });
 
-      if (!r.ok) throw new Error(`Ollama request failed (${r.status})`);
+      if (!r.ok) {
+        const detail = await r.text().catch(() => "");
+        throw new Error(`Ollama ${r.status}: ${detail.slice(0, 300)}`);
+      }
 
       const data = await r.json();
-      return res.json({ response: data.message?.content ?? "", responseData: data });
+      return res.json({ response: data.message?.content ?? "" });
     } catch (err) {
-      console.error(err);
+      console.error("chat failed:", err.message, err.cause || "");
       return res.status(500).json({ error: "AI service failed" });
     }
   });

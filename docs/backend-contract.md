@@ -150,9 +150,15 @@ All routes require a Bearer access token for an active user.
 | POST | `/v1/agent/tasks` | `{ text?, tool?, mode?, conversationId? }` | `202` task |
 | GET | `/v1/agent/tasks/:taskId` | - | `200` task |
 | POST | `/v1/agent/tasks/:taskId/cancel` | - | `200 { ok: true }` |
+| GET | `/v1/agent/conversations/:conversationId/messages` | `?limit=` (max 500) | `{ conversationId, messages: [{ id, conversationId, role, text, senderId, ts }] }` |
 | POST | `/v1/agent/approvals/:approvalId` | `{ decision }` | `200 { ok: true }` |
 | GET | `/v1/agent/usage` | `?period=YYYY-MM-DD` | usage totals |
 | GET | `/v1/policies/effective` | `?subject=` | effective policy |
+
+History `messages` are ordered by `created_at` ascending and reuse the stored
+`messages.created_at` as `ts` (epoch milliseconds), so replay and live frames
+share the same message timestamp. The `limit` query defaults to 500; conversations
+owned by another user return an empty list.
 
 `tool` shape:
 
@@ -558,6 +564,7 @@ device.state { state: "awake" }
 | Type | Payload | Notes |
 |---|---|---|
 | `session.resume` | `{ lastSeq }` | Replays missed events |
+| `conversation.history` | `{ conversationId, requestId? }` | Replies `conversation.history` with stored messages |
 | `user.message` | `{ clientMsgId?, conversationId?, text, mode?: "ask"\|"act", tool?, attachments?, skillIds? }` | `attachments`/`skillIds` are not processed yet |
 | `user.cancel` | `{ reason? }` | Aborts streams and cancels active tasks |
 | `device.state` | `{ state, name?, platform? }` | Also resumes `waiting_for_pc` tasks |
@@ -592,26 +599,40 @@ Not implemented yet (server returns `ack rejected "unsupported_type"` and an
 | `mode.state` | `{ modes: [{ id, name, description, triggers[] }] }` |
 | `users.state` | `{ requestId?, users: [{ userId, displayName, email }] }` |
 | `memory.state` | `{ file, content, sha256, version }` |
-| `agent.message.delta` | `{ conversationId, messageId, text }` |
-| `agent.message.done` | `{ conversationId, messageId }` |
+| `conversation.history` | `{ requestId?, conversationId, messages: [{ id, conversationId, role, text, senderId, ts }] }` |
+| `agent.message.delta` | `{ conversationId, messageId, text, ts }` |
+| `agent.message.done` | `{ conversationId, messageId, ts }` |
+| `agent.thinking.delta` | `{ conversationId, messageId, text, ts }` (only while `OLLAMA_THINK=true`) |
 | `task.accepted` | `{ taskId, status }` |
 | `task.status` | `{ taskId, status, title, detail? }` |
-| `agent.plan.update` | `{ steps: [{ index, text, status: "pending"\|"active"\|"done"\|"failed"\|"skipped" }] }` |
+| `agent.plan.update` | `{ taskId, conversationId, steps: [{ index, text, status: "pending"\|"active"\|"done"\|"failed"\|"skipped" }] }` |
 | `approval.request` | `{ requestId, taskId, tool, summary, params: [{ key, value }], risk, expiresAt, requiresLocalConfirm }` |
 | `task.waiting_for_pc` | `{ taskId, reason, blockedTool }` |
 | `tool.call` | `{ callId, taskId, tool, phase: "started"\|"finished", durationMs?, argsSummary?, result?: { status } }` |
 | `tool.invoke` | `{ callId, taskId, tool, params }` |
 | `usage.update` | `{ period, tokens: { input, output }, toolCalls, desktopActions, vmMinutes }` |
 
-Not emitted yet: `agent.thinking.delta`, `subagent`, `artifact.created`,
+Not emitted yet: `subagent`, `artifact.created`,
 `companion.cancel`, `companion.revoke`, `policy.update`, `group.*`, `voice.*`,
 `instance.state`.
+
+Timestamps: `agent.message.delta`/`agent.message.done`/`agent.thinking.delta`
+carry `ts` (epoch milliseconds) taken from the assistant message's persisted
+`messages.created_at`. The same `ts` is reused for every delta, the `done`, and
+history replay. `group.transcript`/`group.turn` are not implemented here, but
+should keep carrying `ts` when they are.
+
+Reasoning: `agent.message.delta` only ever contains user-visible answer text.
+When `OLLAMA_THINK=true`, Ollama `message.thinking` is routed to
+`agent.thinking.delta` and stops as soon as the first answer `delta` arrives.
+Reasoning is never persisted as message text.
 
 ### 5.7 Ask flow
 
 1. Client sends `user.message` with `mode: "ask"`.
-2. Server acks `accepted` and streams `agent.message.delta` frames.
-3. Server sends `agent.message.done`.
+2. Server acks `accepted` and streams `agent.message.delta` frames (each with the
+   message `ts`); reasoning, if enabled, precedes them as `agent.thinking.delta`.
+3. Server sends `agent.message.done` with the same `ts`.
 4. Cancelling: client sends `user.cancel`; server aborts the stream.
 
 ### 5.8 Act flow, approvals, tools
@@ -766,7 +787,11 @@ WebSocket
 - [ ] Send the on-connect frames from section 5.4.
 - [ ] Handle `ack` and `error` frames.
 - [ ] Track last `seq` and send `session.resume` after reconnect.
-- [ ] Implement ask streaming (`agent.message.delta`/`done`).
+- [ ] Implement ask streaming (`agent.message.delta`/`done`); use payload `ts`
+      as the message timestamp and clear reasoning on the first delta.
+- [ ] Render `agent.thinking.delta` and `agent.plan.update` (scoped by
+      `conversationId`).
+- [ ] Fetch `conversation.history` (or `GET .../messages`) for persisted history.
 - [ ] Implement Act approvals and `tool.invoke` -> `tool.result`.
 - [ ] Render `task.status`, `task.waiting_for_pc`, `tool.call`, `usage.update`.
 
@@ -817,6 +842,7 @@ Only variable names and defaults are listed here; never commit real secrets.
 | `CHAT_REQUIRE_AUTH` | `false` | Require Bearer on `/api/chat` |
 | `OLLAMA_API_URL` | `http://localhost:11434/api/chat` | LLM endpoint |
 | `OLLAMA_MODEL` | `qwen3:8b` | LLM model |
+| `OLLAMA_THINK` | `false` | Stream Ollama reasoning via `agent.thinking.delta` |
 | `MEMORY_MAX_FILE_BYTES` | `1048576` | Memory file quota |
 | `MEMORY_MAX_TOTAL_BYTES` | `10485760` | Memory total quota |
 | `SETTINGS_PHOTO_MAX_BYTES` | `524288` | Profile photo quota |

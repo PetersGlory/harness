@@ -1,6 +1,15 @@
 const { query } = require("../utils/db");
 const { uuid } = require("../utils/security");
 
+function toEpoch(value) {
+  if (!value) return Date.now();
+  if (value instanceof Date) return value.getTime();
+  const numeric = Number(value);
+  if (Number.isFinite(numeric)) return numeric;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : Date.now();
+}
+
 async function ensureConversation(userId, conversationId, title) {
   if (conversationId) {
     const rows = await query("SELECT * FROM conversations WHERE id = ? LIMIT 1", [
@@ -43,11 +52,30 @@ async function addMessage({ id, conversationId, role, text, senderId, clientMsgI
     "INSERT INTO messages (id, conversation_id, role, text, sender_id, client_msg_id) VALUES (?, ?, ?, ?, ?, ?)",
     [id, conversationId, role, text || "", senderId || null, clientMsgId || null]
   );
-  return id;
+  const rows = await query("SELECT created_at FROM messages WHERE id = ? LIMIT 1", [id]);
+  const createdAt = rows[0] ? toEpoch(rows[0].created_at) : Date.now();
+  return { id, createdAt };
 }
 
 async function updateMessageText(id, text) {
   await query("UPDATE messages SET text = ? WHERE id = ?", [text, id]);
+}
+
+async function listMessages(conversationId, userId, limit = 500) {
+  const rows = await query(
+    "SELECT m.id, m.conversation_id, m.role, m.text, m.sender_id, m.created_at " +
+      "FROM messages m JOIN conversations c ON c.id = m.conversation_id " +
+      "WHERE m.conversation_id = ? AND c.user_id = ? ORDER BY m.created_at ASC, m.id ASC LIMIT ?",
+    [conversationId, userId, Number(limit)]
+  );
+  return rows.map((row) => ({
+    id: row.id,
+    conversationId: row.conversation_id,
+    role: row.role,
+    text: row.text,
+    senderId: row.sender_id || null,
+    ts: toEpoch(row.created_at),
+  }));
 }
 
 async function appendEvent({ userId, envelopeId, type, payload, ts }) {
@@ -77,6 +105,7 @@ module.exports = {
   findMessageByClientId,
   addMessage,
   updateMessageText,
+  listMessages,
   appendEvent,
   eventsAfter,
   touchDevice,

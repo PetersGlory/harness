@@ -1,4 +1,5 @@
 const taskModel = require("../../models/taskModel");
+const chatModel = require("../../models/chatModel");
 const usageModel = require("../../models/usageModel");
 const policyModel = require("../../models/policyModel");
 const taskRunner = require("../../services/taskRunner");
@@ -96,6 +97,17 @@ async function getUsage(req, res) {
   }
 }
 
+async function listMessages(req, res) {
+  try {
+    const { conversationId } = req.params;
+    const messages = await chatModel.listMessages(conversationId, req.auth.sub);
+    return res.json({ conversationId, messages });
+  } catch (err) {
+    console.error("conversation history failed", err.message);
+    return res.status(500).json({ error: "Internal error" });
+  }
+}
+
 async function effectivePolicy(req, res) {
   try {
     const policy = await policyModel.effective(req.auth.tenantId);
@@ -111,4 +123,4 @@ async function effectivePolicy(req, res) {
   }
 }
 
-module.exports = { createTask, getTask, cancelTask, decideApproval, getUsage, effectivePolicy };
+module.exports = { createTask, getTask, cancelTask, decideApproval, getUsage, listMessages, effectivePolicy };

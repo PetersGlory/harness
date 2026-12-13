@@ -19,9 +19,26 @@ const toolCalls = new Map();
 const waitingForDevice = new Map();
 const approvedForTask = new Map();
 const cancelledTasks = new Set();
+const taskPlans = new Map();
 
 function emit(userId, type, payload) {
   return broadcastToUser(userId, type, payload);
+}
+
+function emitPlan(task, steps) {
+  return emit(task.user_id, "agent.plan.update", {
+    taskId: task.id,
+    conversationId: task.conversation_id || null,
+    steps,
+  });
+}
+
+function finishPlan(task, status) {
+  const steps = taskPlans.get(task.id);
+  if (!steps) return Promise.resolve();
+  const active = steps.find((step) => step.status === "active");
+  if (active) active.status = status;
+  return emitPlan(task, steps);
 }
 
 function emitTask(task, status, detail) {
@@ -79,12 +96,12 @@ async function createTask({ userId, conversationId, text, mode, title, specs }) 
   });
   const task = await taskModel.get(id);
   await emitTask(task, "planning");
-  await emit(userId, "agent.plan.update", {
-    steps: [
-      { index: 0, text: "Understand the request", status: "done" },
-      { index: 1, text: specs.length ? "Run tools" : "Respond", status: "active" },
-    ],
-  });
+  const steps = [
+    { index: 0, text: "Understand the request", status: "done" },
+    { index: 1, text: specs.length ? "Run tools" : "Respond", status: "active" },
+  ];
+  taskPlans.set(task.id, steps);
+  await emitPlan(task, steps);
   return task;
 }
 
@@ -234,8 +251,18 @@ async function executeTool(task, spec, decision) {
 }
 
 async function completeTask(task, status, detail, { skipMessage = false } = {}) {
+  const planStatus =
+    status === "completed"
+      ? "done"
+      : status === "cancelled"
+        ? "skipped"
+        : status === "failed"
+          ? "failed"
+          : null;
+  if (planStatus) await finishPlan(task, planStatus);
   await taskModel.updateStatus(task.id, status, detail);
   await emitTask(task, status, detail);
+  taskPlans.delete(task.id);
   approvedForTask.delete(task.id);
   cancelledTasks.delete(task.id);
 
@@ -243,7 +270,7 @@ async function completeTask(task, status, detail, { skipMessage = false } = {}) 
     const assistantId = uuid();
     const text =
       detail || (status === "completed" ? "Task completed." : "The task did not complete.");
-    await chatModel.addMessage({
+    const assistant = await chatModel.addMessage({
       id: assistantId,
       conversationId: task.conversation_id,
       role: "assistant",
@@ -253,7 +280,8 @@ async function completeTask(task, status, detail, { skipMessage = false } = {}) 
     });
     await emit(task.user_id, "agent.message.done", {
       conversationId: task.conversation_id,
-      messageId: assistantId,
+      messageId: assistant.id,
+      ts: assistant.createdAt,
     });
   }
 }

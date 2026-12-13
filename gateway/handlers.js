@@ -10,9 +10,10 @@ const { broadcastToUser } = require("./broadcast");
 const routineRunner = require("../services/routineRunner");
 const routineScheduler = require("../services/routineScheduler");
 const taskRunner = require("../services/taskRunner");
-const { streamChat } = require("./ollama");
+const { streamChatParts } = require("./ollama");
 
 const EMPTY_SHA256 = crypto.createHash("sha256").update("").digest("hex");
+const OLLAMA_THINK = process.env.OLLAMA_THINK === "true";
 
 const MEMORY_PATH_RE = /^[A-Za-z0-9._/-]{1,255}$/;
 const MEMORY_MAX_FILE_BYTES = Number(process.env.MEMORY_MAX_FILE_BYTES || 1048576);
@@ -61,34 +62,62 @@ async function sendError(ctx, code, message, retryable = false) {
   return sendFrame(ctx, "error", { code, message, retryable: Boolean(retryable) });
 }
 
-async function runChat(ctx, { conversationId, messageId, text }) {
+async function runChat(ctx, { conversationId, messageId, text, ts }) {
   const controller = new AbortController();
   ctx.streams.set(messageId, controller);
+  const messageTs = Number(ts) || Date.now();
   let full = "";
+  let answerStarted = false;
 
   try {
-    for await (const delta of streamChat({
+    for await (const part of streamChatParts({
       message: text,
       signal: controller.signal,
+      think: OLLAMA_THINK,
     })) {
-      full += delta;
+      if (part.type === "thinking") {
+        if (answerStarted) continue;
+        await sendFrame(ctx, "agent.thinking.delta", {
+          conversationId,
+          messageId,
+          text: part.text,
+          ts: messageTs,
+        });
+        continue;
+      }
+
+      answerStarted = true;
+      full += part.text;
       await sendFrame(ctx, "agent.message.delta", {
         conversationId,
         messageId,
-        text: delta,
+        text: part.text,
+        ts: messageTs,
       });
     }
 
     await chatModel.updateMessageText(messageId, full);
-    await sendFrame(ctx, "agent.message.done", { conversationId, messageId });
+    await sendFrame(ctx, "agent.message.done", {
+      conversationId,
+      messageId,
+      ts: messageTs,
+    });
   } catch (err) {
     await chatModel.updateMessageText(messageId, full);
     if (err.name === "AbortError") {
-      await sendFrame(ctx, "agent.message.done", { conversationId, messageId });
+      await sendFrame(ctx, "agent.message.done", {
+        conversationId,
+        messageId,
+        ts: messageTs,
+      });
     } else {
       console.error("chat stream failed", err.message);
       await sendError(ctx, "ai_failed", "AI service failed", true);
-      await sendFrame(ctx, "agent.message.done", { conversationId, messageId });
+      await sendFrame(ctx, "agent.message.done", {
+        conversationId,
+        messageId,
+        ts: messageTs,
+      });
     }
   } finally {
     ctx.streams.delete(messageId);
@@ -154,7 +183,7 @@ async function handleUserMessage(ctx, envelope) {
     if (specs.length) return;
 
     const assistantId = uuid();
-    await chatModel.addMessage({
+    const assistant = await chatModel.addMessage({
       id: assistantId,
       conversationId: conversation.id,
       role: "assistant",
@@ -164,8 +193,9 @@ async function handleUserMessage(ctx, envelope) {
     });
     runChat(ctx, {
       conversationId: conversation.id,
-      messageId: assistantId,
+      messageId: assistant.id,
       text,
+      ts: assistant.createdAt,
     })
       .then(() => taskRunner.completeSimpleTask(task, "Completed."))
       .catch((err) => console.error("act chat failed", err.message));
@@ -173,7 +203,7 @@ async function handleUserMessage(ctx, envelope) {
   }
 
   const assistantId = uuid();
-  await chatModel.addMessage({
+  const assistant = await chatModel.addMessage({
     id: assistantId,
     conversationId: conversation.id,
     role: "assistant",
@@ -185,8 +215,9 @@ async function handleUserMessage(ctx, envelope) {
   await ack(ctx, envelope.id, "accepted");
   runChat(ctx, {
     conversationId: conversation.id,
-    messageId: assistantId,
+    messageId: assistant.id,
     text,
+    ts: assistant.createdAt,
   });
 }
 
@@ -215,6 +246,21 @@ async function handleResume(ctx, envelope) {
     );
   }
   await ack(ctx, envelope.id, "accepted");
+}
+
+async function handleConversationHistory(ctx, envelope) {
+  const conversationId = envelope.payload?.conversationId;
+  if (typeof conversationId !== "string" || !conversationId) {
+    await ack(ctx, envelope.id, "rejected", "conversation_required");
+    return;
+  }
+  const messages = await chatModel.listMessages(conversationId, ctx.userId);
+  await ack(ctx, envelope.id, "accepted");
+  await sendFrame(ctx, "conversation.history", {
+    requestId: envelope.payload?.requestId,
+    conversationId,
+    messages,
+  });
 }
 
 async function handleCancel(ctx, envelope) {
@@ -512,6 +558,8 @@ async function handleMessage(ctx, raw) {
       return handleResume(ctx, envelope);
     case "user.message":
       return handleUserMessage(ctx, envelope);
+    case "conversation.history":
+      return handleConversationHistory(ctx, envelope);
     case "user.cancel":
       return handleCancel(ctx, envelope);
     case "device.state":

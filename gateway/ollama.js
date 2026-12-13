@@ -1,4 +1,4 @@
-async function* streamChat({ message, system, signal }) {
+async function* streamChatParts({ message, system, signal, think = false }) {
   const ollamaUrl =
     process.env.OLLAMA_API_URL || "http://localhost:11434/api/chat";
   const model = process.env.OLLAMA_MODEL || "qwen3:8b";
@@ -13,7 +13,7 @@ async function* streamChat({ message, system, signal }) {
       model,
       messages,
       stream: true,
-      think: false,
+      think: Boolean(think),
       options: { num_ctx: 16384, temperature: 0.2 },
     }),
     signal,
@@ -45,8 +45,10 @@ async function* streamChat({ message, system, signal }) {
         continue;
       }
 
+      const thinking = frame.message?.thinking;
+      if (thinking) yield { type: "thinking", text: thinking };
       const content = frame.message?.content;
-      if (content) yield content;
+      if (content) yield { type: "content", text: content };
       if (frame.done) return;
     }
   }
@@ -55,12 +57,20 @@ async function* streamChat({ message, system, signal }) {
   if (tail) {
     try {
       const frame = JSON.parse(tail);
+      const thinking = frame.message?.thinking;
+      if (thinking) yield { type: "thinking", text: thinking };
       const content = frame.message?.content;
-      if (content) yield content;
+      if (content) yield { type: "content", text: content };
     } catch {
       return;
     }
   }
 }
 
-module.exports = { streamChat };
+async function* streamChat(options) {
+  for await (const part of streamChatParts(options)) {
+    if (part.type === "content") yield part.text;
+  }
+}
+
+module.exports = { streamChat, streamChatParts };
