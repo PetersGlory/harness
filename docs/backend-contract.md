@@ -230,6 +230,67 @@ Effective policy:
 
 ---
 
+## 3A. Document analyser REST
+
+All routes require a Bearer access token for an active user.
+
+### Document persistence (memory-file protocol)
+
+Documents and the manifest persist through the same `memory.*` WebSocket frames
+(see section 5.5). Allowed `file` values are `memory.md`, `agent.md`,
+`documents/manifest.json`, and `documents/<id>.<ext>` where `<ext>` is one of
+`md`, `csv`, `ppt`, `pdf`. Other paths are rejected with `ack rejected
+invalid_file`.
+
+- Every file is scoped to the authenticated user **and** tenant.
+- Writes carry a monotonic `version` and SHA-256.
+- `memory.save` is optimistic: a stale `baseSha256` returns `ack rejected
+  conflict` and the server pushes the latest `memory.state`.
+- A repeated `requestId` is idempotent (`ack duplicate`).
+- `documents/manifest.json` must be valid JSON (`ack rejected manifest_invalid`
+  otherwise).
+- Quotas return `ack rejected file_too_large` or `quota_exceeded`.
+
+### Structured runs
+
+| Method | Path | Body / headers | Success |
+|---|---|---|---|
+| POST | `/v1/analyser/runs` | `Idempotency-Key`, `{ title?, documentIds[], columns[] }` | `202 { runId, status }` |
+| GET | `/v1/analyser/runs/:runId` | - | run status; `rows` when done |
+| POST | `/v1/analyser/runs/:runId/export.xlsx` | - | `.xlsx` workbook |
+
+Column shape: `{ id, label, format }` with `format` in `text|type|score`; at
+most 12 columns. `columns` and `documentIds` are required and must be unique.
+`Idempotency-Key` is required; replaying it returns the original run.
+
+Run status: `queued|running|done|error|cancelled`. Runs stream progress over the
+WebSocket using `analyser.run.update`, `analyser.run.done`, and
+`analyser.run.error` (section 5.6), and can be cancelled with `analyser.cancel`.
+
+Rules:
+
+- Results map by `documentId` × `columnId`; model-returned names/order are
+  ignored.
+- One cell per document × column; unanswered cells are empty strings.
+- `score` is normalized to `High|Medium|Low|Unknown`; `type` is a short label;
+  `text` is plain/bullet text.
+- Runs that exceed `ANALYSER_MAX_INPUT_CHARS` fail with `context_limit` instead
+  of truncating.
+- A failed or cancelled run persists no partial table.
+
+Export requirements:
+
+- `Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet`
+  and `Content-Disposition: attachment; filename="<title>.xlsx"`.
+- One worksheet: `Document` header plus one column per requested column, one row
+  per document in request order, blanks preserved.
+- Cells beginning with `=`, `+`, `-`, `@`, tab, or carriage return are prefixed
+  with `'` (formula-injection protection).
+- Incomplete run -> `409 { "error": "run_incomplete" }`; missing/foreign run ->
+  `404`.
+
+---
+
 ## 4. Admin REST
 
 All routes are under `/v1/admin`. Every route requires an admin Bearer token.
@@ -573,8 +634,9 @@ device.state { state: "awake" }
 | `mode.list` | `{ requestId? }` | Replies `mode.state` |
 | `users.list` | `{ requestId? }` | Replies current user only |
 | `memory.read` | `{ file, requestId? }` | Replies `memory.state` |
-| `memory.save` | `{ file, content, baseSha256, requestId? }` | Conflict -> `rejected` `"conflict"` |
+| `memory.save` | `{ file, content, baseSha256, requestId? }` | Conflict -> `rejected` `"conflict"`; repeated `requestId` -> `duplicate` |
 | `settings.update` | `{ baseVersion, ...fields }` | Fields: `agentName,tone,avatar,voice,language,theme,username,photo` |
+| `analyser.cancel` | `{ runId }` | Aborts a queued/running analyser run |
 | `task.request` | `{ text, mode?, title?, conversationId?, tool? }` | Creates a task and replies `task.accepted` |
 | `task.cancel` | `{ taskId }` | Cancels an active task |
 | `approval.decision` | `{ approvalId?, requestId?, decision }` | `decision`: `approve_once`, `approve_for_task`, `deny` |
@@ -611,6 +673,9 @@ Not implemented yet (server returns `ack rejected "unsupported_type"` and an
 | `tool.call` | `{ callId, taskId, tool, phase: "started"\|"finished", durationMs?, argsSummary?, result?: { status } }` |
 | `tool.invoke` | `{ callId, taskId, tool, params }` |
 | `usage.update` | `{ period, tokens: { input, output }, toolCalls, desktopActions, vmMinutes }` |
+| `analyser.run.update` | `{ runId, status, completedDocuments, totalDocuments }` |
+| `analyser.run.done` | `{ runId, rows: [{ documentId, cells }], warnings: [] }` |
+| `analyser.run.error` | `{ runId, code, message, retryable }` |
 
 Not emitted yet: `subagent`, `artifact.created`,
 `companion.cancel`, `companion.revoke`, `policy.update`, `group.*`, `voice.*`,
@@ -845,6 +910,14 @@ Only variable names and defaults are listed here; never commit real secrets.
 | `OLLAMA_THINK` | `false` | Stream Ollama reasoning via `agent.thinking.delta` |
 | `MEMORY_MAX_FILE_BYTES` | `1048576` | Memory file quota |
 | `MEMORY_MAX_TOTAL_BYTES` | `10485760` | Memory total quota |
+| `MEMORY_MAX_FILE_CHARS` | `500000` | Per-file character cap (documents) |
+| `MEMORY_MAX_TOTAL_CHARS` | `5000000` | Per-user stored character quota |
+| `DOCUMENT_MAX_COUNT` | `100` | Max stored `documents/<id>.<ext>` files |
+| `MANIFEST_MAX_BYTES` | `262144` | `documents/manifest.json` size cap |
+| `ANALYSER_MAX_INPUT_CHARS` | `120000` | Structured run context budget |
+| `ANALYSER_MAX_DOCUMENTS` | `40` | Max documents per structured run |
+| `ANALYSER_BATCH_DOCS` | `4` | Documents per model call |
+| `ANALYSER_MAX_ATTEMPTS` | `3` | Transient model retry attempts |
 | `SETTINGS_PHOTO_MAX_BYTES` | `524288` | Profile photo quota |
 | `APPROVAL_TTL_MS` | `60000` | Approval timeout |
 | `TOOL_TTL_MS` | `120000` | Desktop tool timeout |
@@ -874,3 +947,4 @@ Changelog:
 | Date | Change |
 |---|---|
 | 2026-12-10 | Initial contract: auth, admin read/write, agent tasks, WS tasks/approvals/tools, usage, audit |
+| 2026-12-13 | Document analyser: tenant-scoped memory documents with quotas/idempotency, structured runs (`/v1/analyser/runs`), `analyser.cancel` + `analyser.run.*` frames, `.xlsx` export |

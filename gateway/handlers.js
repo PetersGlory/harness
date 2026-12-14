@@ -10,14 +10,20 @@ const { broadcastToUser } = require("./broadcast");
 const routineRunner = require("../services/routineRunner");
 const routineScheduler = require("../services/routineScheduler");
 const taskRunner = require("../services/taskRunner");
+const analyserRunner = require("../services/analyserRunner");
 const { streamChatParts } = require("./ollama");
 
 const EMPTY_SHA256 = crypto.createHash("sha256").update("").digest("hex");
 const OLLAMA_THINK = process.env.OLLAMA_THINK === "true";
 
 const MEMORY_PATH_RE = /^[A-Za-z0-9._/-]{1,255}$/;
+const DOCUMENT_PATH_RE = /^documents\/([A-Za-z0-9._-]+)\.(md|csv|ppt|pdf)$/;
 const MEMORY_MAX_FILE_BYTES = Number(process.env.MEMORY_MAX_FILE_BYTES || 1048576);
 const MEMORY_MAX_TOTAL_BYTES = Number(process.env.MEMORY_MAX_TOTAL_BYTES || 10485760);
+const MEMORY_MAX_FILE_CHARS = Number(process.env.MEMORY_MAX_FILE_CHARS || 500000);
+const MEMORY_MAX_TOTAL_CHARS = Number(process.env.MEMORY_MAX_TOTAL_CHARS || 5000000);
+const DOCUMENT_MAX_COUNT = Number(process.env.DOCUMENT_MAX_COUNT || 100);
+const MANIFEST_MAX_BYTES = Number(process.env.MANIFEST_MAX_BYTES || 262144);
 const SETTINGS_PHOTO_MAX_BYTES = Number(process.env.SETTINGS_PHOTO_MAX_BYTES || 524288);
 const SETTINGS_FIELDS = [
   "agentName",
@@ -33,7 +39,12 @@ const SETTINGS_FIELDS = [
 function isValidMemoryPath(file) {
   if (typeof file !== "string" || !MEMORY_PATH_RE.test(file)) return false;
   if (file.startsWith("/") || file.includes("..")) return false;
-  return true;
+  if (file === "memory.md" || file === "agent.md") return true;
+  if (file === memoryModel.MANIFEST_FILE) return true;
+  const match = DOCUMENT_PATH_RE.exec(file);
+  if (!match) return false;
+  const id = match[1];
+  return id !== "." && id !== "..";
 }
 
 async function sendFrame(ctx, type, payload) {
@@ -427,7 +438,7 @@ async function handleMemoryRead(ctx, envelope) {
     return;
   }
 
-  const row = await memoryModel.get(ctx.userId, file);
+  const row = await memoryModel.get(ctx.userId, ctx.tenantId, file);
   await ack(ctx, envelope.id, "accepted");
   await sendFrame(
     ctx,
@@ -444,7 +455,7 @@ async function handleMemoryRead(ctx, envelope) {
 }
 
 async function handleMemorySave(ctx, envelope) {
-  const { file, content, baseSha256 } = envelope.payload || {};
+  const { file, content, baseSha256, requestId } = envelope.payload || {};
   if (!isValidMemoryPath(file)) {
     await ack(ctx, envelope.id, "rejected", "invalid_file");
     return;
@@ -457,6 +468,21 @@ async function handleMemorySave(ctx, envelope) {
     await ack(ctx, envelope.id, "rejected", "base_sha_required");
     return;
   }
+  if (requestId !== undefined && requestId !== null) {
+    if (typeof requestId !== "string" || requestId.length === 0 || requestId.length > 128) {
+      await ack(ctx, envelope.id, "rejected", "invalid_request_id");
+      return;
+    }
+  }
+  if (file === memoryModel.MANIFEST_FILE) {
+    try {
+      const parsed = JSON.parse(content);
+      if (!parsed || typeof parsed !== "object") throw new Error("manifest");
+    } catch {
+      await ack(ctx, envelope.id, "rejected", "manifest_invalid");
+      return;
+    }
+  }
   if (Buffer.byteLength(content, "utf8") > MEMORY_MAX_FILE_BYTES) {
     await ack(ctx, envelope.id, "rejected", "file_too_large");
     return;
@@ -465,20 +491,38 @@ async function handleMemorySave(ctx, envelope) {
   const sha256 = crypto.createHash("sha256").update(content).digest("hex");
   const result = await memoryModel.saveIfSha({
     userId: ctx.userId,
+    tenantId: ctx.tenantId,
     file,
     content,
     baseSha256,
     sha256,
+    requestId: requestId || null,
     maxFileBytes: MEMORY_MAX_FILE_BYTES,
     maxTotalBytes: MEMORY_MAX_TOTAL_BYTES,
+    maxFileChars: MEMORY_MAX_FILE_CHARS,
+    maxTotalChars: MEMORY_MAX_TOTAL_CHARS,
+    maxDocumentCount: DOCUMENT_MAX_COUNT,
+    manifestMaxBytes: MANIFEST_MAX_BYTES,
   });
 
   if (result.conflict) {
     await ack(ctx, envelope.id, "rejected", "conflict");
+    const current = await memoryModel.get(ctx.userId, ctx.tenantId, file);
+    if (current) {
+      await sendFrame(ctx, "memory.state", current);
+    }
     return;
   }
-  if (result.tooLarge) {
-    await ack(ctx, envelope.id, "rejected", "quota_exceeded");
+  if (result.error) {
+    await ack(ctx, envelope.id, "rejected", result.error);
+    return;
+  }
+  if (result.duplicate) {
+    await ack(ctx, envelope.id, "duplicate");
+    const current = await memoryModel.get(ctx.userId, ctx.tenantId, result.file || file);
+    if (current) {
+      await broadcastToUser(ctx.userId, "memory.state", current);
+    }
     return;
   }
 
@@ -539,6 +583,16 @@ async function handleSettingsUpdate(ctx, envelope) {
   });
 }
 
+async function handleAnalyserCancel(ctx, envelope) {
+  const runId = envelope.payload?.runId;
+  if (typeof runId !== "string" || !runId) {
+    await ack(ctx, envelope.id, "rejected", "run_required");
+    return;
+  }
+  const result = await analyserRunner.cancel(ctx.userId, runId);
+  await ack(ctx, envelope.id, result.ok ? "accepted" : "rejected", result.reason);
+}
+
 async function handleMessage(ctx, raw) {
   let envelope;
   try {
@@ -586,6 +640,8 @@ async function handleMessage(ctx, raw) {
       return handleMemorySave(ctx, envelope);
     case "settings.update":
       return handleSettingsUpdate(ctx, envelope);
+    case "analyser.cancel":
+      return handleAnalyserCancel(ctx, envelope);
     default:
       await ack(ctx, envelope.id, "rejected", "unsupported_type");
       await sendError(

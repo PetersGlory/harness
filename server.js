@@ -11,6 +11,7 @@ const adminAuthRoutes = require("./routes/adminAuthRoutes");
 const adminRoutes = require("./routes/adminRoutes");
 const agentRoutes = require("./routes/agentRoutes");
 const policyRoutes = require("./routes/policyRoutes");
+const analyserRoutes = require("./routes/analyserRoutes");
 const authController = require("./controllers/userControllers/authController");
 const { attachGateway } = require("./gateway/server");
 const routineScheduler = require("./services/routineScheduler");
@@ -84,6 +85,7 @@ function createApp() {
   app.use("/v1/admin", adminRoutes);
   app.use("/v1/agent", agentRoutes);
   app.use("/v1/policies", policyRoutes);
+  app.use("/v1/analyser", analyserRoutes);
 
   return app;
 }
