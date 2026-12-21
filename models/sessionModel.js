@@ -46,7 +46,13 @@ async function listByUser(userId, limit = 100) {
   );
 }
 
-async function listByTenant(tenantId, limit = 200) {
+async function listByTenant(tenantId, limit = 200, userId) {
+  if (userId) {
+    return query(
+      "SELECT s.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE u.tenant_id = ? AND s.user_id = ? ORDER BY s.created_at DESC LIMIT ?",
+      [tenantId, userId, Number(limit)]
+    );
+  }
   return query(
     "SELECT s.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE u.tenant_id = ? ORDER BY s.created_at DESC LIMIT ?",
     [tenantId, Number(limit)]

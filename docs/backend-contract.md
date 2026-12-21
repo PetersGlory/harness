@@ -314,6 +314,10 @@ Sensitive routes are marked **step-up** and may return `403 step_up_required`.
 | GET | `/tenants/:tenantId/users` | `limit` (max 500, default 100), `offset`, `search` | array of users |
 | GET | `/tenants/:tenantId/users/:userId` | - | `{ user, sessions, devices, tasks }` |
 | GET | `/tenants/:tenantId/users/export.csv` | - | CSV (up to 500 users) |
+| POST | `/tenants/:tenantId/users` | `{ email, password?, displayName?, role?, groups? }` **step-up** | `201` user (`409` duplicate email) |
+| POST | `/tenants/:tenantId/users/import` | `{ users: [{ email, password?, displayName?, role?, groups? }] }` (1-500) **step-up** | `201 { created: [{ id, email }], errors: [{ email, error }] }` |
+| POST | `/tenants/:tenantId/users/:userId/password` | `{ password }` **step-up** | `{ ok: true }` |
+| POST | `/tenants/:tenantId/users/:userId/support-login` | `{ gateway? }` **step-up** | `{ handoffToken, launchUrl, expiresAt }` |
 | PATCH | `/tenants/:tenantId/users/:userId` | `{ displayName?, status?, role? }` **step-up** | user |
 
 User shape:
@@ -334,13 +338,24 @@ User shape:
   or `member`; otherwise `400`.
 - Setting status to anything other than `active` revokes all sessions and
   refresh tokens for that user.
+- Passwords must be at least 12 characters. When `password` is omitted on
+  create/import, an unguessable random password is stored (user can be issued a
+  support login or have the password set later).
+- `groups` is an optional array of group ids in the tenant; the new user is
+  added as a `member` (`400` if any group is unknown; user creation is rolled
+  back).
+- `POST .../password` revokes all sessions and refresh tokens for that user.
+- `support-login` returns a one-time `handoffToken` valid for 5 minutes and a
+  `launchUrl` (`com.companion.desktop://support?handoffToken=...&gateway=...`).
+  The desktop exchanges it via `POST /v1/support/exchange` for a normal token
+  pair for the target user.
 
 ### 4.3 Sessions, tasks, activity
 
 | Method | Path | Query | Response |
 |---|---|---|---|
-| GET | `/tenants/:tenantId/sessions` | `limit` (max 500) | array of sessions |
-| GET | `/tenants/:tenantId/tasks` | `limit` (max 500) | array of tasks |
+| GET | `/tenants/:tenantId/sessions` | `limit` (max 500), `userId?` | array of sessions |
+| GET | `/tenants/:tenantId/tasks` | `limit` (max 500), `userId?`, `status?` | array of tasks |
 
 Session shape:
 
@@ -387,13 +402,17 @@ Group shape:
 
 ### 4.5 Modes
 
-| Method | Path | Response |
-|---|---|---|
-| GET | `/tenants/:tenantId/modes` | array of `{ id, name, description, triggers[] }` |
-| GET | `/tenants/:tenantId/modes/usage` | `{ total: 0, modes: [{ ...mode, usage: 0 }] }` |
+| Method | Path | Body | Response |
+|---|---|---|---|
+| GET | `/tenants/:tenantId/modes` | - | array of `{ id, name, description, triggers[] }` |
+| GET | `/tenants/:tenantId/modes/usage` | - | `{ total, modes: [{ ...mode, usage }] }` |
+| POST | `/tenants/:tenantId/modes` | `{ name, description?, triggers? }` **step-up** | `201` mode |
+| PATCH | `/tenants/:tenantId/modes/:modeId` | `{ name?, description?, triggers? }` **step-up** | mode |
+| DELETE | `/tenants/:tenantId/modes/:modeId` | - **step-up** | `{ ok: true }` |
 
-`modes/usage` is currently a placeholder; `usage` is always `0` until mode
-assignment tracking exists.
+Mode usage counts message/task requests that include the mode id in
+`skillIds` (`usage_events.kind = "mode:<modeId>"`), summed across users in the
+tenant.
 
 ### 4.6 Devices
 
@@ -442,7 +461,8 @@ Device shape:
 | GET | `/tenants/:tenantId/policies/:policyId` | - | policy |
 | POST | `/tenants/:tenantId/policies` | `{ document? }` **step-up** | `201` draft policy |
 | POST | `/tenants/:tenantId/policies/:policyId/publish` | - **step-up** | published policy |
-| GET | `/tenants/:tenantId/policy/effective` | `?subject=` | `{ subject, policy }` |
+| GET | `/tenants/:tenantId/policies/effective` | `?subject=` | `{ subject, policy }` |
+| GET | `/tenants/:tenantId/policy/effective` | `?subject=` | `{ subject, policy }` (legacy alias) |
 
 Policy shape:
 
@@ -460,6 +480,13 @@ Policy shape:
 
 Publishing an already-published policy returns `409`.
 
+Effective policy layering: when `subject` (a user id) is supplied, the
+published document's optional `subjects[subject]` object is deep-merged over
+the tenant-level document (nested `subjects` chains are applied up to 8
+levels). Objects merge recursively; arrays and scalars from the subject layer
+replace the tenant value. The resolved document has `subjects` stripped and
+the response envelope includes `subject`.
+
 Policy document forms accepted by the gateway:
 
 ```json
@@ -472,9 +499,6 @@ approval:
 ```json
 { "tools": ["system.info", "file.read"] }
 ```
-
-`subject` is accepted but currently ignored: the effective policy is
-tenant-wide. There is no layered policy merge yet.
 
 ### 4.9 Audit
 
@@ -625,19 +649,35 @@ device.state { state: "awake" }
 | Type | Payload | Notes |
 |---|---|---|
 | `session.resume` | `{ lastSeq }` | Replays missed events |
-| `conversation.history` | `{ conversationId, requestId? }` | Replies `conversation.history` with stored messages |
-| `user.message` | `{ clientMsgId?, conversationId?, text, mode?: "ask"\|"act", tool?, attachments?, skillIds? }` | `attachments`/`skillIds` are not processed yet |
+| `conversation.open` | `{ conversationId, requestId? }` | Replies `conversation.transcript` with `title` and stored messages |
+| `conversation.history` | `{ conversationId, requestId? }` | Legacy alias; replies `conversation.history` with `title` and stored messages |
+| `conversation.list` | `{ requestId? }` | Replies `conversation.state` (newest first, up to 100) |
+| `conversation.delete` | `{ conversationId }` | Deletes conversation + messages/attachments; broadcasts `conversation.deleted`. Rejected `"busy"` if an active task uses it |
+| `user.message` | `{ clientMsgId?, conversationId?, text, mode?: "ask"\|"act", tool?, attachments?, skillIds? }` | `clientMsgId` idempotent (`duplicate`); `attachments` link staged refs; `skillIds` increment mode usage |
 | `user.cancel` | `{ reason? }` | Aborts streams and cancels active tasks |
 | `device.state` | `{ state, name?, platform? }` | Also resumes `waiting_for_pc` tasks |
 | `routine.list` | `{ requestId? }` | Replies `routine.state` |
-| `routine.run_now` | `{ routineId, missedRunId?, groupId? }` | Groups not supported |
+| `routine.upsert` | `{ routineId?, name, intervalMs, prompt, paused? }` | Creates/updates personal routine, broadcasts `routine.state` |
+| `routine.delete` | `{ routineId }` | Deletes personal routine, broadcasts `routine.state` |
+| `routine.run_now` | `{ routineId, missedRunId?, groupId? }` | Group routines are not executed by the scheduler yet |
 | `mode.list` | `{ requestId? }` | Replies `mode.state` |
 | `users.list` | `{ requestId? }` | Replies current user only |
+| `attachment.upload` | `{ ref, name, mime?, size?, data }` | `data` is base64; stages file, links via message `attachments: [{ ref }]`. Duplicate `ref` -> `duplicate`; > limit -> `file_too_large`; size mismatch -> `size_mismatch` |
+| `group.sync` | `{ requestId? }` | Replies `group.list` for current user's groups |
+| `group.open` | `{ groupId, requestId? }` | Replies `group.transcript` (members only) |
+| `group.create` | `{ groupId?, name }` | Caller becomes host; broadcasts `group.list` |
+| `group.add_member` | `{ groupId, email }` | Host/admin only; broadcasts `group.list`. Errors: `already_member`, `unknown_user` |
+| `group.remove_member` | `{ groupId, userId }` | Host/admin only; `host_cannot_be_removed`, `not_a_member`; broadcasts `group.list` |
+| `group.set_admin` | `{ groupId, userId, admin }` | Host/admin only; `host_is_admin`, `unchanged`, `not_a_member`; broadcasts `group.list` |
+| `group.message` | `{ groupId, clientMsgId?, text, skillIds?, attachments? }` | Members only; `clientMsgId` idempotent; broadcasts `group.turn`, then streams `group.message.delta`/`group.message.done` |
+| `group.routine.list` | `{ groupId, requestId? }` | Members only; replies `group.routine.state` |
+| `group.routine.upsert` | `{ groupId, routineId?, name, intervalMs, prompt }` | Host/admin only; broadcasts `group.routine.state` |
+| `group.routine.delete` | `{ groupId, routineId }` | Host/admin only; broadcasts `group.routine.state` |
 | `memory.read` | `{ file, requestId? }` | Replies `memory.state` |
 | `memory.save` | `{ file, content, baseSha256, requestId? }` | Conflict -> `rejected` `"conflict"`; repeated `requestId` -> `duplicate` |
 | `settings.update` | `{ baseVersion, ...fields }` | Fields: `agentName,tone,avatar,voice,language,theme,username,photo` |
 | `analyser.cancel` | `{ runId }` | Aborts a queued/running analyser run |
-| `task.request` | `{ text, mode?, title?, conversationId?, tool? }` | Creates a task and replies `task.accepted` |
+| `task.request` | `{ clientMsgId?, text, mode?, title?, conversationId?, tool?, attachments?, skillIds? }` | Ensures conversation, persists user turn, creates a task, replies `task.accepted` |
 | `task.cancel` | `{ taskId }` | Cancels an active task |
 | `approval.decision` | `{ approvalId?, requestId?, decision }` | `decision`: `approve_once`, `approve_for_task`, `deny` |
 | `tool.result` | `{ callId, taskId?, status: "ok"\|"error", result?, error? }` | Reply to `tool.invoke` |
@@ -645,9 +685,6 @@ device.state { state: "awake" }
 Not implemented yet (server returns `ack rejected "unsupported_type"` and an
 `error` frame):
 
-- `attachment.upload`
-- `group.create`, `group.add_member`, `group.remove_member`, `group.set_admin`,
-  `group.sync`, `group.open`, `group.message`, `group.routine.*`
 - `voice.session.start`, `voice.audio`, `voice.session.end`
 
 ### 5.6 Server -> client frames (implemented)
@@ -661,7 +698,16 @@ Not implemented yet (server returns `ack rejected "unsupported_type"` and an
 | `mode.state` | `{ modes: [{ id, name, description, triggers[] }] }` |
 | `users.state` | `{ requestId?, users: [{ userId, displayName, email }] }` |
 | `memory.state` | `{ file, content, sha256, version }` |
-| `conversation.history` | `{ requestId?, conversationId, messages: [{ id, conversationId, role, text, senderId, ts }] }` |
+| `conversation.state` | `{ requestId?, conversations: [{ conversationId, title, createdAt, updatedAt, messageCount, lastMessagePreview }] }` |
+| `conversation.transcript` | `{ requestId?, conversationId, title, messages: [{ id, conversationId, role, text, senderId, ts, clientMsgId?, attachments? }] }` |
+| `conversation.history` | Legacy alias of `conversation.transcript`: `{ requestId?, conversationId, title, messages: [...] }` |
+| `conversation.deleted` | `{ conversationId }` (broadcast to user's connections) |
+| `group.list` | `{ requestId?, groups: [{ groupId, name, hostUserId, createdAt, members[], admins[] }] }` |
+| `group.transcript` | `{ groupId, requestId?, messages: [{ id, role, text, senderId, senderName, ts, attachments[] }] }` |
+| `group.turn` | `{ groupId, message: { id, role, text, senderId, senderName, ts, attachments[] } }` |
+| `group.message.delta` | `{ groupId, messageId, text }` |
+| `group.message.done` | `{ groupId, messageId, text }` |
+| `group.routine.state` | `{ groupId, routines: [{ id, name, intervalMs, prompt, nextRunAt, paused }], missed: [], requestId? }` |
 | `agent.message.delta` | `{ conversationId, messageId, text, ts }` |
 | `agent.message.done` | `{ conversationId, messageId, ts }` |
 | `agent.thinking.delta` | `{ conversationId, messageId, text, ts }` (only while `OLLAMA_THINK=true`) |
@@ -678,14 +724,18 @@ Not implemented yet (server returns `ack rejected "unsupported_type"` and an
 | `analyser.run.error` | `{ runId, code, message, retryable }` |
 
 Not emitted yet: `subagent`, `artifact.created`,
-`companion.cancel`, `companion.revoke`, `policy.update`, `group.*`, `voice.*`,
+`companion.cancel`, `companion.revoke`, `policy.update`, `voice.*`,
 `instance.state`.
 
 Timestamps: `agent.message.delta`/`agent.message.done`/`agent.thinking.delta`
 carry `ts` (epoch milliseconds) taken from the assistant message's persisted
 `messages.created_at`. The same `ts` is reused for every delta, the `done`, and
-history replay. `group.transcript`/`group.turn` are not implemented here, but
-should keep carrying `ts` when they are.
+history replay. `group.transcript` messages and `group.turn` carry `ts`; group
+message deltas do not.
+
+Routine payloads are broadcast to all of the user's connections on upsert/delete.
+Group routine upserts/deletes are admin/host-only and broadcast to all group
+members. Group routines are stored but not yet executed by the scheduler.
 
 Reasoning: `agent.message.delta` only ever contains user-visible answer text.
 When `OLLAMA_THINK=true`, Ollama `message.thinking` is routed to
@@ -802,13 +852,13 @@ paths are below. Frontend should use the current paths until aliases are added.
 | `POST .../policy/:id/publish` | `POST .../policies/:policyId/publish` | Path differs |
 | `POST .../enrollment-tokens` | `POST .../enrollment` | Path differs |
 | `PATCH .../users/:id/status` | `PATCH .../users/:userId` | Body-based |
-| `POST .../users` | - | Not implemented |
-| `POST .../users/import` | - | Not implemented |
-| `POST .../users/:id/support-login` | - | Not implemented |
-| `GET/POST/PATCH/DELETE .../modes*` | `GET .../modes`, `GET .../modes/usage` | CRUD not implemented |
+| `POST .../users` | same | Implemented |
+| `POST .../users/import` | same | Implemented |
+| `POST .../users/:id/support-login` | same | Implemented |
+| `GET/POST/PATCH/DELETE .../modes*` | same | Implemented (usage tracked via `skillIds`) |
 | `GET .../integrity` | `GET .../audit/verify` | Different scope/name |
 | `GET .../usage/series?bucketSec=` | `GET .../usage/series` | `bucketSec` ignored |
-| `GET .../policy/effective?subject=` | same | `subject` ignored |
+| `GET .../policy/effective?subject=` | same (plus `/policies/effective`) | Implemented (subject layered) |
 
 ---
 
@@ -816,21 +866,18 @@ paths are below. Frontend should use the current paths until aliases are added.
 
 Not implemented yet:
 
-- Groups over WebSocket (`group.*`) and group routines.
 - Voice (`voice.*`, STT/TTS).
-- Attachments (`attachment.upload`).
-- Admin modes create/update/delete.
-- Admin user create/import/support-login.
+- Execution of group routines by the scheduler (they are stored and listed).
 - Enrollment token consumption / device registration.
-- Layered policy merge (`subject` layers), policy signatures, and
-  `policy.update` push to desktops.
+- Policy signatures and `policy.update` push to desktops.
+- Document import REST endpoint and whiteboard sync.
 - Token accounting for LLM usage (`tokens.input`/`tokens.output` remain 0
   unless written by another path).
-- Mode usage statistics (`modes/usage` placeholder).
 - Per-tenant quotas and distributed rate limiting.
 - WebSocket connect verifies the JWT only; it does not re-check user status or
   session revocation after the token was issued.
-- Task-creation idempotency keys.
+- Attachment blob cleanup/retention after conversation deletion (metadata is
+  removed; staged blobs for unlinked uploads are kept).
 - Structured logging/request IDs and graceful shutdown.
 - Chat `/api/chat` timeout and streaming.
 - Email delivery; in development the reset token is logged to the server

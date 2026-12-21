@@ -22,6 +22,14 @@ async function get(tenantId, userId) {
   return rows[0] || null;
 }
 
+async function findByEmail(tenantId, email) {
+  const rows = await query(
+    "SELECT id, tenant_id, email, display_name, status, role, created_at FROM users WHERE tenant_id = ? AND email = ? LIMIT 1",
+    [tenantId, email]
+  );
+  return rows[0] || null;
+}
+
 async function create({ id, tenantId, email, passwordHash, displayName, role }) {
   await query(
     "INSERT INTO users (id, tenant_id, email, password_hash, display_name, status, role) VALUES (?, ?, ?, ?, ?, 'active', ?)",
@@ -66,4 +74,12 @@ async function updateAdmin(tenantId, userId, { displayName, status, role }) {
   await query(`UPDATE users SET ${sets.join(", ")} WHERE id = ? AND tenant_id = ?`, params);
 }
 
-module.exports = { listByTenant, get, create, updateStatus, updatePassword, updateAdmin };
+module.exports = {
+  listByTenant,
+  get,
+  findByEmail,
+  create,
+  updateStatus,
+  updatePassword,
+  updateAdmin,
+};

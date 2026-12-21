@@ -443,6 +443,14 @@ async function cancelActiveForUser(userId) {
   }
 }
 
+async function hasActiveConversation(userId, conversationId) {
+  if (!conversationId) return false;
+  const tasks = await taskModel.listByUser(userId, 50);
+  return tasks.some(
+    (task) => task.conversation_id === conversationId && !TERMINAL.has(task.status)
+  );
+}
+
 module.exports = {
   detectTools,
   createTask,
@@ -456,4 +464,5 @@ module.exports = {
   resumeWaiting,
   cancelTask,
   cancelActiveForUser,
+  hasActiveConversation,
 };

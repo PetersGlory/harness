@@ -13,8 +13,32 @@ router.get("/tenants", readController.listTenants);
 router.get("/tenants/:tenantId/integration/dsh", tenantScope, readController.integrationDsh);
 
 router.get("/tenants/:tenantId/users/export.csv", tenantScope, readController.exportUsers);
+router.post(
+  "/tenants/:tenantId/users/import",
+  tenantScope,
+  requireStepUp(),
+  writeController.importUsers
+);
+router.post(
+  "/tenants/:tenantId/users/:userId/password",
+  tenantScope,
+  requireStepUp(),
+  writeController.setUserPassword
+);
+router.post(
+  "/tenants/:tenantId/users/:userId/support-login",
+  tenantScope,
+  requireStepUp(),
+  writeController.supportLogin
+);
 router.get("/tenants/:tenantId/users/:userId", tenantScope, readController.getUser);
 router.get("/tenants/:tenantId/users", tenantScope, readController.listUsers);
+router.post(
+  "/tenants/:tenantId/users",
+  tenantScope,
+  requireStepUp(),
+  writeController.createUser
+);
 
 router.get("/tenants/:tenantId/sessions", tenantScope, readController.listSessions);
 router.get("/tenants/:tenantId/tasks", tenantScope, readController.listTasks);
@@ -22,11 +46,34 @@ router.get("/tenants/:tenantId/groups", tenantScope, readController.listGroups);
 
 router.get("/tenants/:tenantId/modes/usage", tenantScope, readController.modeUsage);
 router.get("/tenants/:tenantId/modes", tenantScope, readController.listModes);
+router.post(
+  "/tenants/:tenantId/modes",
+  tenantScope,
+  requireStepUp(),
+  writeController.createMode
+);
+router.patch(
+  "/tenants/:tenantId/modes/:modeId",
+  tenantScope,
+  requireStepUp(),
+  writeController.updateMode
+);
+router.delete(
+  "/tenants/:tenantId/modes/:modeId",
+  tenantScope,
+  requireStepUp(),
+  writeController.deleteMode
+);
 
 router.get("/tenants/:tenantId/devices", tenantScope, readController.listDevices);
 router.get("/tenants/:tenantId/policy/effective", tenantScope, readController.effectivePolicy);
 
 router.get("/tenants/:tenantId/policies", tenantScope, writeController.listPolicies);
+router.get(
+  "/tenants/:tenantId/policies/effective",
+  tenantScope,
+  readController.effectivePolicy
+);
 router.get("/tenants/:tenantId/policies/:policyId", tenantScope, writeController.getPolicy);
 router.post(
   "/tenants/:tenantId/policies",

@@ -178,13 +178,21 @@ const getUser = route(async (req, res) => {
 
 const listSessions = route(async (req, res) => {
   const limit = numberParam(req.query.limit, 100, 500);
-  const rows = await sessionModel.listByTenant(req.params.tenantId, limit);
+  const rows = await sessionModel.listByTenant(
+    req.params.tenantId,
+    limit,
+    req.query.userId || undefined
+  );
   res.json(rows.map(mapSession));
 });
 
 const listTasks = route(async (req, res) => {
   const limit = numberParam(req.query.limit, 200, 500);
-  const rows = await taskModel.listByTenant(req.params.tenantId, limit);
+  const rows = await taskModel.listByTenant(req.params.tenantId, {
+    limit,
+    status: req.query.status || undefined,
+    userId: req.query.userId || undefined,
+  });
   res.json(rows.map(mapTask));
 });
 
@@ -199,17 +207,24 @@ const listModes = route(async (req, res) => {
 
 const modeUsage = route(async (req, res) => {
   const modes = await modeModel.listByTenant(req.params.tenantId);
-  res.json({ total: 0, modes: modes.map((mode) => ({ ...mode, usage: 0 })) });
+  const usage = await modeModel.usageByTenant(req.params.tenantId);
+  const shaped = modes.map((mode) => ({ ...mode, usage: usage[mode.id] || 0 }));
+  const total = shaped.reduce((sum, mode) => sum + mode.usage, 0);
+  res.json({ total, modes: shaped });
 });
 
 const listDevices = route(async (req, res) => {
   const limit = numberParam(req.query.limit, 200, 500);
-  const rows = await deviceModel.listByTenant(req.params.tenantId, limit);
+  const rows = await deviceModel.listByTenant(
+    req.params.tenantId,
+    limit,
+    req.query.userId || undefined
+  );
   res.json(rows.map(mapDevice));
 });
 
 const effectivePolicy = route(async (req, res) => {
-  const policy = await policyModel.effective(req.params.tenantId);
+  const policy = await policyModel.effective(req.params.tenantId, req.query.subject || null);
   res.json({ subject: req.query.subject || null, policy });
 });
 

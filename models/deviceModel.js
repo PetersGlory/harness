@@ -1,6 +1,12 @@
 const { query } = require("../utils/db");
 
-async function listByTenant(tenantId, limit = 200) {
+async function listByTenant(tenantId, limit = 200, userId) {
+  if (userId) {
+    return query(
+      "SELECT d.id, d.user_id, d.name, d.platform, d.device_key, d.state, d.last_seen, d.revoked_at, d.created_at, u.email, u.display_name FROM devices d JOIN users u ON u.id = d.user_id WHERE u.tenant_id = ? AND d.user_id = ? ORDER BY d.last_seen DESC LIMIT ?",
+      [tenantId, userId, Number(limit)]
+    );
+  }
   return query(
     "SELECT d.id, d.user_id, d.name, d.platform, d.device_key, d.state, d.last_seen, d.revoked_at, d.created_at, u.email, u.display_name FROM devices d JOIN users u ON u.id = d.user_id WHERE u.tenant_id = ? ORDER BY d.last_seen DESC LIMIT ?",
     [tenantId, Number(limit)]

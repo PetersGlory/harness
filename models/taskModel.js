@@ -36,10 +36,23 @@ async function listByUser(userId, limit = 100) {
   );
 }
 
-async function listByTenant(tenantId, limit = 200) {
+async function listByTenant(tenantId, { limit = 200, status, userId } = {}) {
+  const clauses = ["u.tenant_id = ?"];
+  const params = [tenantId];
+  if (status) {
+    clauses.push("t.status = ?");
+    params.push(status);
+  }
+  if (userId) {
+    clauses.push("t.user_id = ?");
+    params.push(userId);
+  }
+  params.push(Number(limit));
   return query(
-    "SELECT t.* FROM tasks t JOIN users u ON u.id = t.user_id WHERE u.tenant_id = ? ORDER BY t.created_at DESC LIMIT ?",
-    [tenantId, Number(limit)]
+    `SELECT t.* FROM tasks t JOIN users u ON u.id = t.user_id WHERE ${clauses.join(
+      " AND "
+    )} ORDER BY t.created_at DESC LIMIT ?`,
+    params
   );
 }
 

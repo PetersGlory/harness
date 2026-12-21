@@ -61,12 +61,52 @@ async function publish(id, tenantId) {
   return get(tenantId, id);
 }
 
-async function effective(tenantId) {
+function deepMerge(base, override) {
+  const result = { ...base };
+  for (const [key, value] of Object.entries(override || {})) {
+    if (
+      value &&
+      typeof value === "object" &&
+      !Array.isArray(value) &&
+      result[key] &&
+      typeof result[key] === "object" &&
+      !Array.isArray(result[key])
+    ) {
+      result[key] = deepMerge(result[key], value);
+    } else {
+      result[key] = value;
+    }
+  }
+  return result;
+}
+
+function resolveDocument(document, subject) {
+  const subjects = document.subjects;
+  if (!subject || !subjects || typeof subjects !== "object" || Array.isArray(subjects)) {
+    return document;
+  }
+  const { subjects: _ignored, ...base } = document;
+  let merged = base;
+  let current = subjects;
+  for (let depth = 0; depth < 8; depth += 1) {
+    if (!current || typeof current !== "object" || Array.isArray(current)) break;
+    const layer = current[subject];
+    if (!layer || typeof layer !== "object" || Array.isArray(layer)) break;
+    const { subjects: nested, ...layerBase } = layer;
+    merged = deepMerge(merged, layerBase);
+    current = nested;
+  }
+  return merged;
+}
+
+async function effective(tenantId, subject = null) {
   const rows = await query(
     "SELECT * FROM policies WHERE tenant_id = ? AND status = 'published' ORDER BY version DESC LIMIT 1",
     [tenantId]
   );
-  return shape(rows[0]);
+  const policy = shape(rows[0]);
+  if (!policy) return null;
+  return { ...policy, document: resolveDocument(policy.document || {}, subject) };
 }
 
-module.exports = { listByTenant, get, createDraft, publish, effective };
+module.exports = { listByTenant, get, createDraft, publish, effective, deepMerge };
