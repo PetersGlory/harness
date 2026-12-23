@@ -26,7 +26,13 @@ function createApp() {
   const app = express();
 
   app.use(express.json({ limit: "5mb" }));
-  app.use(cors({ origin: process.env.ALLOWED_ORIGINS?.split(",") || false }));
+  app.use(
+    cors({
+      origin: process.env.ALLOWED_ORIGINS
+        ? process.env.ALLOWED_ORIGINS.split(",").map((o) => o.trim()).filter(Boolean)
+        : false,
+    })
+  );
 
   app.post("/api/chat", async (req, res) => {
     try {

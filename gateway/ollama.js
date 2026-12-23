@@ -1,7 +1,8 @@
 async function* streamChatParts({ message, system, signal, think = false }) {
   const ollamaUrl =
-    process.env.OLLAMA_API_URL || "http://localhost:11434/api/chat";
+    process.env.OLLAMA_API_URL || "http://127.0.0.1:11434/api/chat";
   const model = process.env.OLLAMA_MODEL || "qwen3:8b";
+  const numCtx = Number(process.env.OLLAMA_NUM_CTX) || 4096;
   const messages = [];
   if (system) messages.push({ role: "system", content: system });
   messages.push({ role: "user", content: message });
@@ -14,7 +15,8 @@ async function* streamChatParts({ message, system, signal, think = false }) {
       messages,
       stream: true,
       think: Boolean(think),
-      options: { num_ctx: 16384, temperature: 0.2 },
+      keep_alive: "30m",
+      options: { num_ctx: numCtx, temperature: 0.2 },
     }),
     signal,
   });
