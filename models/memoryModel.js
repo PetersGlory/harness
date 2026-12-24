@@ -22,10 +22,10 @@ async function get(userId, tenantId, file) {
   };
 }
 
-async function getByRequestId(userId, requestId) {
+async function getByRequestId(userId, tenantId, requestId) {
   const rows = await query(
-    "SELECT file, sha256, version FROM memory_save_requests WHERE user_id = ? AND request_id = ? LIMIT 1",
-    [userId, requestId]
+    "SELECT file, sha256, version FROM memory_save_requests WHERE user_id = ? AND tenant_id = ? AND request_id = ? LIMIT 1",
+    [userId, tenantId, requestId]
   );
   return rows[0] || null;
 }
@@ -67,8 +67,8 @@ function saveIfShaOnce({
 
     if (requestId) {
       const [prior] = await conn.query(
-        "SELECT file, sha256, version FROM memory_save_requests WHERE user_id = ? AND request_id = ? LIMIT 1",
-        [userId, requestId]
+        "SELECT file, sha256, version FROM memory_save_requests WHERE user_id = ? AND tenant_id = ? AND request_id = ? LIMIT 1",
+        [userId, tenantId, requestId]
       );
       if (prior[0]) {
         return {
@@ -85,10 +85,13 @@ function saveIfShaOnce({
       [userId, tenantId, file]
     );
     const row = rows[0];
-    const currentSha = row ? row.sha256 : EMPTY_SHA256;
-
-    if (String(baseSha256) !== currentSha) {
-      return { conflict: true, sha256: currentSha, version: row ? Number(row.version) : 0 };
+    const base = typeof baseSha256 === "string" ? baseSha256 : "";
+    if (!row) {
+      if (base !== "" && base !== EMPTY_SHA256) {
+        return { conflict: true, sha256: EMPTY_SHA256, version: 0 };
+      }
+    } else if (!base || base !== row.sha256) {
+      return { conflict: true, sha256: row.sha256, version: Number(row.version) };
     }
 
     const nextBytes = Buffer.byteLength(content, "utf8");
@@ -97,7 +100,7 @@ function saveIfShaOnce({
     const existingChars = row ? charLength(row.content) : 0;
 
     if (nextBytes > maxFileBytes || nextChars > maxFileChars) {
-      return { conflict: false, error: "file_too_large" };
+      return { conflict: false, error: "quota_exceeded" };
     }
 
     if (file === MANIFEST_FILE && nextBytes > manifestMaxBytes) {
@@ -151,8 +154,8 @@ function saveIfShaOnce({
 
     if (requestId) {
       await conn.query(
-        "INSERT INTO memory_save_requests (user_id, request_id, file, sha256, version) VALUES (?, ?, ?, ?, ?)",
-        [userId, requestId, file, sha256, nextVersion]
+        "INSERT INTO memory_save_requests (user_id, tenant_id, request_id, file, sha256, version) VALUES (?, ?, ?, ?, ?, ?)",
+        [userId, tenantId, requestId, file, sha256, nextVersion]
       );
     }
 

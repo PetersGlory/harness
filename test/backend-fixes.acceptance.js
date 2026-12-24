@@ -255,7 +255,9 @@ test("backend fixes: settings, memory, modes, attachments, Act, resume, reasonin
     const memoryMdAck = await c.waitFor(
       (f) => f.type === "ack" && f.payload.refId === memoryMd
     );
-    assert.strictEqual(memoryMdAck.payload.status, "accepted");
+    assert.strictEqual(memoryMdAck.payload.status, "rejected");
+    assert.strictEqual(memoryMdAck.payload.detail, "not_found");
+    assert.ok(!c.frames.some((f) => f.type === "memory.state" && f.payload.file === "memory.md" && f.payload.version === 0));
 
     const voiceReq = sendFrame(ws, "voice.session.start", { sessionId: "s1", mode: "tap" });
     const voiceAck = await c.waitFor((f) => f.type === "ack" && f.payload.refId === voiceReq);
@@ -308,7 +310,7 @@ test("backend fixes: settings, memory, modes, attachments, Act, resume, reasonin
     });
     const bigAck = await c.waitFor((f) => f.type === "ack" && f.payload.refId === uploadBig);
     assert.strictEqual(bigAck.payload.status, "rejected");
-    assert.strictEqual(bigAck.payload.detail, "file_too_large");
+    assert.strictEqual(bigAck.payload.detail, "too_large");
 
     const askConvId = uuid();
     requests.length = 0;

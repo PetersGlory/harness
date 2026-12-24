@@ -24,24 +24,24 @@ function withDefaults(doc) {
   return { ...DEFAULT_SETTINGS, ...(doc || {}) };
 }
 
-async function get(userId) {
+async function get(userId, tenantId) {
   await query(
-    "INSERT IGNORE INTO settings (user_id, doc_json, version) VALUES (?, ?, 0)",
-    [userId, JSON.stringify(DEFAULT_SETTINGS)]
+    "INSERT IGNORE INTO settings (user_id, tenant_id, doc_json, version) VALUES (?, ?, ?, 0)",
+    [userId, tenantId, JSON.stringify(DEFAULT_SETTINGS)]
   );
   const rows = await query(
-    "SELECT doc_json, version FROM settings WHERE user_id = ? LIMIT 1",
-    [userId]
+    "SELECT doc_json, version FROM settings WHERE user_id = ? AND tenant_id = ? LIMIT 1",
+    [userId, tenantId]
   );
   if (!rows[0]) return { doc: { ...DEFAULT_SETTINGS }, version: 0 };
   return { doc: withDefaults(parseDoc(rows[0].doc_json)), version: Number(rows[0].version) };
 }
 
-function updateIfVersion(userId, baseVersion, patch) {
+function updateIfVersion(userId, tenantId, baseVersion, patch) {
   return withTransaction(async (conn) => {
     const [rows] = await conn.query(
-      "SELECT doc_json, version FROM settings WHERE user_id = ? FOR UPDATE",
-      [userId]
+      "SELECT doc_json, version FROM settings WHERE user_id = ? AND tenant_id = ? FOR UPDATE",
+      [userId, tenantId]
     );
     const row = rows[0];
     const currentVersion = row ? Number(row.version) : 0;
@@ -62,13 +62,13 @@ function updateIfVersion(userId, baseVersion, patch) {
     const nextVersion = currentVersion + 1;
     if (row) {
       await conn.query(
-        "UPDATE settings SET doc_json = ?, version = ? WHERE user_id = ?",
-        [JSON.stringify(mergedDoc), nextVersion, userId]
+        "UPDATE settings SET doc_json = ?, version = ? WHERE user_id = ? AND tenant_id = ?",
+        [JSON.stringify(mergedDoc), nextVersion, userId, tenantId]
       );
     } else {
       await conn.query(
-        "INSERT INTO settings (user_id, doc_json, version) VALUES (?, ?, ?)",
-        [userId, JSON.stringify(mergedDoc), nextVersion]
+        "INSERT INTO settings (user_id, tenant_id, doc_json, version) VALUES (?, ?, ?, ?)",
+        [userId, tenantId, JSON.stringify(mergedDoc), nextVersion]
       );
     }
 

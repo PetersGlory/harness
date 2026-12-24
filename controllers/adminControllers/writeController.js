@@ -227,7 +227,7 @@ const updateGroup = route(async (req, res) => {
   if (name !== undefined && !isNonEmptyString(name)) {
     return res.status(400).json({ error: "name must be a non-empty string" });
   }
-  await groupModel.updateSettings(groupId, { name, agentMuted, memberPolicy });
+  await groupModel.updateSettings(groupId, { name, agentMuted, memberPolicy }, tenantId);
   await audit({
     tenantId,
     actorId: req.auth.sub,
@@ -262,7 +262,7 @@ async function addGroupsForUser(tenantId, userId, groups) {
     if (!group) return `group not found: ${groupId}`;
   }
   for (const groupId of groups) {
-    await groupModel.addMember(groupId, userId, "member");
+    await groupModel.addMember(groupId, tenantId, userId, "member");
   }
   return null;
 }

@@ -258,7 +258,7 @@ test("analyser acceptance", { timeout: 90000 }, async (t) => {
     });
     const invalidAck = await c.waitFor(
       (f) =>
-        f.type === "ack" && f.payload.status === "rejected" && f.payload.detail === "invalid_file"
+        f.type === "ack" && f.payload.status === "rejected" && f.payload.detail === "invalid_path"
     );
     assert.ok(invalidAck);
 
@@ -273,7 +273,7 @@ test("analyser acceptance", { timeout: 90000 }, async (t) => {
       (f) =>
         f.type === "ack" &&
         f.payload.status === "rejected" &&
-        f.payload.detail === "manifest_invalid"
+        f.payload.detail === "invalid:manifest"
     );
     assert.ok(manifestAck);
 

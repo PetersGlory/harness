@@ -154,11 +154,19 @@ All routes require a Bearer access token for an active user.
 | POST | `/v1/agent/approvals/:approvalId` | `{ decision }` | `200 { ok: true }` |
 | GET | `/v1/agent/usage` | `?period=YYYY-MM-DD` | usage totals |
 | GET | `/v1/policies/effective` | `?subject=` | effective policy |
+| GET | `/v1/attachments/:ref` | - | `200` attachment bytes |
 
 History `messages` are ordered by `created_at` ascending and reuse the stored
 `messages.created_at` as `ts` (epoch milliseconds), so replay and live frames
 share the same message timestamp. The `limit` query defaults to 500; conversations
 owned by another user return an empty list.
+
+`GET /v1/attachments/:ref` requires a desktop Bearer token. The attachment owner
+or a member of the group the attachment is linked to may download it; all other
+users receive `404`. Responses set `Content-Type`, `X-Content-Type-Options:
+nosniff`, `Content-Length`, and a sanitized `Content-Disposition` (ASCII
+`filename` fallback plus UTF-8 `filename*`). CORS permits `ALLOWED_ORIGINS` and
+the desktop origins `tauri://localhost` and `http://tauri.localhost`.
 
 `tool` shape:
 
@@ -237,19 +245,29 @@ All routes require a Bearer access token for an active user.
 ### Document persistence (memory-file protocol)
 
 Documents and the manifest persist through the same `memory.*` WebSocket frames
-(see section 5.5). Allowed `file` values are `memory.md`, `agent.md`,
-`documents/manifest.json`, and `documents/<id>.<ext>` where `<ext>` is one of
-`md`, `csv`, `ppt`, `pdf`. Other paths are rejected with `ack rejected
-invalid_file`.
+(see section 5.5). Allowed `file` values are exactly `memory.md`, `agent.md`,
+`documents/manifest.json`, and `documents/<id>.<ext>` where `<id>` matches
+`^[A-Za-z0-9_-]{1,64}$` and `<ext>` is one of `md`, `csv`, `ppt`, `pdf`. Any
+other path (traversal, absolute paths, nested folders, other extensions, or
+uppercase) is rejected with `ack rejected invalid_path`.
 
 - Every file is scoped to the authenticated user **and** tenant.
-- Writes carry a monotonic `version` and SHA-256.
-- `memory.save` is optimistic: a stale `baseSha256` returns `ack rejected
-  conflict` and the server pushes the latest `memory.state`.
+- Writes carry a monotonic `version` and SHA-256. A new file may omit
+  `baseSha256` or send an empty string; an existing file requires the current
+  SHA-256.
+- `memory.save` is optimistic: a missing/empty/mismatched `baseSha256` for an
+  existing file returns `ack rejected conflict` and the server pushes the latest
+  `memory.state` when the file exists.
+- Reading any allowed path that does not exist returns `ack rejected not_found`
+  (including `memory.md` and `agent.md`).
 - A repeated `requestId` is idempotent (`ack duplicate`).
-- `documents/manifest.json` must be valid JSON (`ack rejected manifest_invalid`
-  otherwise).
-- Quotas return `ack rejected file_too_large` or `quota_exceeded`.
+- `documents/manifest.json` must be valid JSON with a numeric `version`, a
+  `documents` array of objects containing string `id`, `kind`, `name`, and
+  numeric/string `updatedAt`; `kind` is one of `word`, `excel`, `powerpoint`,
+  `pdf`. Invalid content returns `ack rejected invalid:manifest` without
+  overwriting the stored manifest. Valid JSON is stored verbatim, preserving
+  unknown fields and collections.
+- Quotas return `ack rejected quota_exceeded`.
 
 ### Structured runs
 
@@ -553,12 +571,16 @@ Defaults (version 0, inserted on first read/update):
 | `language` | `^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$`, max 32 chars (`invalid:language`) |
 | `theme` | one of `system, light, dark, auto` (case-insensitive, stored trimmed; `invalid:theme`) |
 | `username` | string, max 255 chars (`invalid:username`) |
-| `photo` | `null`, `""`, or `data:image/<type>;base64,...` within `SETTINGS_PHOTO_MAX_BYTES` UTF-8 bytes (`invalid:photo`) |
+| `photo` | `""` clears to `null`; non-empty value must match `^data:image/(jpeg\|png\|webp);base64,[A-Za-z0-9+/]+={0,2}$`, be canonical non-empty base64, fit `SETTINGS_PHOTO_MAX_CHARS` characters (default 2,000,000; overflow -> `photo_too_large`) and `SETTINGS_PHOTO_MAX_BYTES` decoded bytes (default `floor(chars*3/4)`; overflow -> `photo_too_large`). Malformed values and a `null` photo reject `invalid:photo`. |
 
-A `null` field value resets the stored override to its default. `baseVersion`
-must be a non-negative integer (`invalid:baseVersion`). Validation runs before
-policy-lock and version checks; a stale version returns `version_conflict` and
-pushes the authoritative `settings.updated` state.
+Field values are validated before the policy-lock and version checks. A
+successful update increments `version` and broadcasts the full `settings.updated`
+document to every connection of that user. `photo: ""` stores `null` (the
+default), so the subsequent document omits/falsies the photo. A stale
+`baseVersion` returns `version_conflict` and sends the authoritative
+`settings.updated` document to the requesting socket. Any field in the
+effective policy's locked list returns `policy_locked` without changing state;
+`baseVersion` must be a non-negative integer (`invalid:baseVersion`).
 
 ### 4.10 Audit
 
@@ -683,9 +705,20 @@ Every mutating frame should be acked:
 ```
 
 Common rejection details include `text_required`, `conversation_required`,
-`invalid:<field>`, `policy_locked`, `version_conflict`, `duplicate`,
-`file_too_large`, `size_mismatch`, `unsupported_type`, `not_implemented`, and
-`not_found`.
+`invalid:<field>`, `invalid_path`, `invalid:manifest`, `invalid:baseVersion`,
+`policy_locked`, `version_conflict`, `conflict`, `quota_exceeded`,
+`photo_too_large`, `invalid_ref`, `invalid_name`, `data_required`,
+`invalid_data`, `invalid_attachment`, `invalid_attachments`,
+`attachment_not_found`, `attachment_in_use`, `too_large`, `size_mismatch`,
+`unsupported_type`, `duplicate`, `not_implemented`, `group_full`,
+`member_changes_host_only`, `host_is_admin`, `host_cannot_be_removed`,
+`admins_only`, `not_a_member`, `unchanged`, and `not_found`.
+
+Malformed frames and unexpected handler failures are also acked: invalid
+envelopes use an `error` frame, while a valid frame whose handler throws
+returns `ack rejected internal_error` (never a silent failure). Transport
+payload limits are configured so large attachment/photo updates fit; see
+section 10.
 
 Protocol/server errors:
 
@@ -729,20 +762,20 @@ device.state { state: "awake" }
 | `routine.run_now` | `{ routineId, missedRunId?, groupId? }` | Group routines are not executed by the scheduler yet |
 | `mode.list` | `{ requestId? }` | Replies `mode.state` (all tenant modes, including disabled) |
 | `users.list` | `{ requestId? }` | Replies current user only |
-| `attachment.upload` | `{ ref, name, mime?, size?, data }` | `data` is base64; stages file, links via message `attachments: [{ ref }]`. Validation order: ref/name/data, base64, byte limit, declared size, MIME. Duplicate `ref` -> `duplicate`; > `ATTACHMENT_MAX_BYTES` -> `file_too_large`; `size` != decoded bytes -> `size_mismatch`; unsupported MIME/extension -> `unsupported_type`. Images/audio are stored but not content-extracted; text, PDF, DOCX, XLSX, PPTX are extracted on use |
+| `attachment.upload` | `{ ref, name, mime?, size?, data }` | `data` is base64 for one attachment. Validation/accepted codes: `invalid_ref`, `invalid_name` (sanitized name blank/`.`/`..` or >255), `data_required`, `duplicate`, `invalid_data`, `too_large` (> `MAX_ATTACHMENT_BYTES`), `size_mismatch`, `unsupported_type`, `storage_error`; accepted stages the file for the authenticated user/tenant with stored SHA-256. Names have control chars removed and `/`/`\\` replaced with `_`. Allowed MIME/extension pairs: DOCX/XLSX/PPTX, PDF, `text/plain` (`txt\|text\|log`), `text/markdown` (`md\|markdown`; alias `text/x-markdown`), `text/csv` (`csv`), `application/json` (`json`), `image/png`, `image/jpeg` (`jpg\|jpeg`), `audio/webm` (`webm`), `audio/ogg` (`ogg`), `audio/mp4` (`m4a\|mp4`; alias `audio/m4a`). Staged attachments are deleted after `ATTACHMENT_STAGE_TTL_MS` (default 1h) by the cleanup job (interval `ATTACHMENT_CLEANUP_INTERVAL_MS`, default 5m); linked attachments are never cleaned |
 | `group.sync` | `{ requestId? }` | Replies `group.list` for current user's groups |
 | `group.open` | `{ groupId, requestId? }` | Replies `group.transcript` (members only) |
 | `group.create` | `{ groupId?, name }` | Caller becomes host; broadcasts `group.list` |
-| `group.add_member` | `{ groupId, email }` | Host/admin only; broadcasts `group.list`. Errors: `already_member`, `unknown_user` |
+| `group.add_member` | `{ groupId, email }` | Host/admin only; broadcasts `group.list`. Errors: `already_member`, `unknown_user`, `group_full` (default capacity `GROUP_MAX_MEMBERS=100`) |
 | `group.remove_member` | `{ groupId, userId }` | Host/admin only; `host_cannot_be_removed`, `not_a_member`; broadcasts `group.list` |
-| `group.set_admin` | `{ groupId, userId, admin }` | Host/admin only; `host_is_admin`, `unchanged`, `not_a_member`; broadcasts `group.list` |
-| `group.message` | `{ groupId, clientMsgId?, text, skillIds?, attachments? }` | Members only; `clientMsgId` idempotent; `attachments` contribute extracted text/notices to that turn; `skillIds` resolve enabled modes for the reply; broadcasts `group.turn`, then streams `group.message.delta`/`group.message.done` |
-| `group.routine.list` | `{ groupId, requestId? }` | Members only; replies `group.routine.state` |
-| `group.routine.upsert` | `{ groupId, routineId?, name, intervalMs, prompt }` | Host/admin only; broadcasts `group.routine.state` |
-| `group.routine.delete` | `{ groupId, routineId }` | Host/admin only; broadcasts `group.routine.state` |
-| `memory.read` | `{ file, requestId? }` | Replies `memory.state`; missing `memory.md`/`agent.md` lazily return empty; any other missing file (including `documents/...` and manifest) -> rejected `not_found` |
-| `memory.save` | `{ file, content, baseSha256, requestId? }` | Conflict -> `rejected` `"conflict"`; repeated `requestId` -> `duplicate` |
-| `settings.update` | `{ baseVersion, ...fields }` | Fields: `agentName,tone,avatar,voice,language,theme,username,photo`. Validation -> `invalid:<field>` / `invalid:baseVersion`; locked field -> `policy_locked`; stale version -> `version_conflict` plus authoritative `settings.updated`; accepted updates broadcast `settings.updated` |
+| `group.set_admin` | `{ groupId, userId, admin }` | Host/admin only; `host_is_admin`, `unchanged`, `not_a_member`, `member_changes_host_only` (non-host callers cannot modify admins or promote anyone); broadcasts `group.list` |
+| `group.message` | `{ groupId, clientMsgId?, text, skillIds?, attachments? }` | Members only (others `not_a_member`). Attachment list validates `invalid_attachment`/`invalid_attachments`; same-sender staged refs must exist (`attachment_not_found`) and be unused (`attachment_in_use`), then message + links persist atomically. `clientMsgId` is idempotent per group (`duplicate`). Persisted `group.turn`, `group.transcript`, and prompt extraction use attachment shape `{ ref, kind, name, url }` in request order (`kind` from `attachmentText.classify`; URL `${PUBLIC_BASE_URL}/v1/attachments/<encoded ref>`, relative when unset). Broadcasts `group.turn`, then streams `group.message.delta`/`group.message.done` |
+| `group.routine.list` | `{ groupId, requestId? }` | Group routines are not implemented: replies only `ack rejected "not_implemented"` |
+| `group.routine.upsert` | `{ groupId, routineId?, name, intervalMs, prompt }` | Replies only `ack rejected "not_implemented"` |
+| `group.routine.delete` | `{ groupId, routineId }` | Replies only `ack rejected "not_implemented"` |
+| `memory.read` | `{ file, requestId? }` | Invalid paths -> rejected `invalid_path`; replies `memory.state` when present; any missing allowed file -> rejected `not_found` |
+| `memory.save` | `{ file, content, baseSha256?, requestId? }` | Validation -> `invalid_path`, `invalid:manifest`, `content_required`, `invalid_base_sha`, `invalid_request_id`; conflict -> rejected `conflict` plus authoritative `memory.state`; quota -> rejected `quota_exceeded`; repeated `requestId` -> `duplicate`; success broadcasts `memory.state` to all user connections |
+| `settings.update` | `{ baseVersion, ...fields }` | Fields: `agentName,tone,avatar,voice,language,theme,username,photo`. Validation -> `invalid:<field>` / `invalid:baseVersion` / `photo_too_large`; `photo: ""` clears to `null`; locked field -> `policy_locked`; stale version -> `version_conflict` plus authoritative `settings.updated`; accepted updates broadcast `settings.updated` to all user connections |
 | `analyser.cancel` | `{ runId }` | Aborts a queued/running analyser run |
 | `task.request` | `{ clientMsgId?, text, mode?, title?, conversationId?, tool?, attachments?, skillIds? }` | Ensures conversation, persists user turn, links attachments, resolves selected modes, creates a task, replies `task.accepted` |
 | `task.cancel` | `{ taskId }` | Cancels an active task |
@@ -754,6 +787,8 @@ separate `error` frame):
 
 - `voice.session.start`, `voice.audio`, `voice.session.end`, and any unknown
   `voice.*`
+- `group.routine.list`, `group.routine.upsert`, `group.routine.delete` (group
+  routines are not implemented)
 - Unknown `analyser.*` frames (known analyser frames keep their handlers)
 
 Other unknown frame types return `ack rejected "unsupported_type"` plus an
@@ -775,11 +810,10 @@ Other unknown frame types return `ack rejected "unsupported_type"` plus an
 | `conversation.history` | Legacy alias of `conversation.transcript`: `{ requestId?, conversationId, title, messages: [...] }` |
 | `conversation.deleted` | `{ conversationId }` (broadcast to user's connections) |
 | `group.list` | `{ requestId?, groups: [{ groupId, name, hostUserId, createdAt, members[], admins[] }] }` |
-| `group.transcript` | `{ groupId, requestId?, messages: [{ id, role, text, senderId, senderName, ts, attachments[] }] }` |
-| `group.turn` | `{ groupId, message: { id, role, text, senderId, senderName, ts, attachments[] } }` |
+| `group.transcript` | `{ groupId, requestId?, messages: [{ id, role, text, senderId, senderName, ts, clientMsgId?, attachments: [{ ref, kind, name, url }] }] }` |
+| `group.turn` | `{ groupId, message: { id, role, text, senderId, senderName, ts, clientMsgId?, attachments: [{ ref, kind, name, url }] } }` |
 | `group.message.delta` | `{ groupId, messageId, text }` |
 | `group.message.done` | `{ groupId, messageId, text }` |
-| `group.routine.state` | `{ groupId, routines: [{ id, name, intervalMs, prompt, nextRunAt, paused }], missed: [], requestId? }` |
 | `agent.message.delta` | `{ conversationId, messageId, text, ts }` |
 | `agent.message.done` | `{ conversationId, messageId, ts }` |
 | `agent.thinking.delta` | `{ conversationId, messageId, text, ts }` (only while `OLLAMA_THINK=true`; transient, never persisted/replayed or written to message text) |
@@ -806,8 +840,9 @@ history replay. `group.transcript` messages and `group.turn` carry `ts`; group
 message deltas do not.
 
 Routine payloads are broadcast to all of the user's connections on upsert/delete.
-Group routine upserts/deletes are admin/host-only and broadcast to all group
-members. Group routines are stored but not yet executed by the scheduler.
+Group routine frames (`group.routine.list`, `group.routine.upsert`,
+`group.routine.delete`) are not implemented and only ack rejected
+`not_implemented`; no `group.routine.state` frame is emitted.
 
 Reasoning: `agent.message.delta` only ever contains user-visible answer text.
 When `OLLAMA_THINK=true`, Ollama `message.thinking` is routed to
@@ -1044,26 +1079,33 @@ Only variable names and defaults are listed here; never commit real secrets.
 | `BCRYPT_ROUNDS` | `10` | Password hashing cost |
 | `AUTH_RATE_LIMIT` | `60` | Per-IP auth rate limit / 60s |
 | `AUTH_EMAIL_RATE_LIMIT` | `10` | Per-email auth rate limit / 60s |
-| `ALLOWED_ORIGINS` | unset | Comma-separated CORS origins |
+| `ALLOWED_ORIGINS` | unset | Comma-separated extra CORS origins (always allows `tauri://localhost` and `http://tauri.localhost`) |
 | `CHAT_REQUIRE_AUTH` | `false` | Require Bearer on `/api/chat` |
 | `OLLAMA_API_URL` | `http://localhost:11434/api/chat` | LLM endpoint |
 | `OLLAMA_MODEL` | `qwen3:8b` | LLM model |
 | `OLLAMA_NUM_CTX` | `4096` | Context size hint (also sets default attachment prompt budget when unset) |
 | `OLLAMA_THINK` | `false` | Request/stream Ollama reasoning via transient `agent.thinking.delta` |
-| `ATTACHMENT_MAX_BYTES` | `52428800` | Max decoded attachment upload size |
+| `MAX_ATTACHMENT_BYTES` | `52428800` | Max decoded attachment upload size (`ATTACHMENT_MAX_BYTES` accepted as legacy alias) |
+| `WS_MAX_PAYLOAD` | `max(80 MiB, ceil(MAX_ATTACHMENT_BYTES*4/3) + 2 MiB)` | WebSocket frame size limit |
+| `EXPRESS_JSON_LIMIT` | `max(80mb, ceil((MAX_ATTACHMENT_BYTES*4/3 + 2 MiB)/1 MiB)mb)` | Express JSON body limit for base64 payloads |
+| `PUBLIC_BASE_URL` | unset | Origin prefix for attachment URLs in `group.turn`/`group.transcript`; relative URL when unset |
+| `GROUP_MAX_MEMBERS` | `100` | Maximum members (including host) per group |
+| `ATTACHMENT_STAGE_TTL_MS` | `3600000` | Unattached staged attachment retention before cleanup |
+| `ATTACHMENT_CLEANUP_INTERVAL_MS` | `300000` | Background staged-attachment cleanup interval |
 | `ATTACHMENT_PROMPT_MAX_CHARS` | derived from `OLLAMA_NUM_CTX` (`max(2000, numCtx*2)`) | Max extracted attachment characters in one prompt |
 | `ACT_TOOL_CALLING` | `true` (enabled unless `"false"`) | Natural-language Act tool selection |
-| `MEMORY_MAX_FILE_BYTES` | `1048576` | Memory file quota |
-| `MEMORY_MAX_TOTAL_BYTES` | `10485760` | Memory total quota |
-| `MEMORY_MAX_FILE_CHARS` | `500000` | Per-file character cap (documents) |
-| `MEMORY_MAX_TOTAL_CHARS` | `5000000` | Per-user stored character quota |
+| `MEMORY_MAX_FILE_BYTES` | `5242880` | Memory file quota |
+| `MEMORY_MAX_TOTAL_BYTES` | `52428800` | Memory total quota |
+| `MEMORY_MAX_FILE_CHARS` | `5000000` | Per-file character cap (documents) |
+| `MEMORY_MAX_TOTAL_CHARS` | `50000000` | Per-user stored character quota |
 | `DOCUMENT_MAX_COUNT` | `100` | Max stored `documents/<id>.<ext>` files |
 | `MANIFEST_MAX_BYTES` | `262144` | `documents/manifest.json` size cap |
 | `ANALYSER_MAX_INPUT_CHARS` | `120000` | Structured run context budget |
 | `ANALYSER_MAX_DOCUMENTS` | `40` | Max documents per structured run |
 | `ANALYSER_BATCH_DOCS` | `4` | Documents per model call |
 | `ANALYSER_MAX_ATTEMPTS` | `3` | Transient model retry attempts |
-| `SETTINGS_PHOTO_MAX_BYTES` | `524288` | Profile photo quota |
+| `SETTINGS_PHOTO_MAX_CHARS` | `2000000` | Profile photo data URI character cap |
+| `SETTINGS_PHOTO_MAX_BYTES` | `floor(SETTINGS_PHOTO_MAX_CHARS*3/4)` (`1500000`) | Profile photo decoded byte cap |
 | `APPROVAL_TTL_MS` | `60000` | Approval timeout |
 | `TOOL_TTL_MS` | `120000` | Desktop tool timeout |
 | `ROUTINE_POLL_MS` | scheduler default | Routine poll interval |
@@ -1094,3 +1136,4 @@ Changelog:
 | 2026-12-10 | Initial contract: auth, admin read/write, agent tasks, WS tasks/approvals/tools, usage, audit |
 | 2026-12-13 | Document analyser: tenant-scoped memory documents with quotas/idempotency, structured runs (`/v1/analyser/runs`), `analyser.cancel` + `analyser.run.*` frames, `.xlsx` export |
 | 2026-12-24 | Settings defaults/validation/policy locks (`invalid:<field>`, `policy_locked`, `version_conflict` + state push); mode `instructions`/`enabled` with system prompt injection; attachment extraction/notices/truncation and upload validation order; natural-language Act tool suggestion with explanation fallback; missing memory docs `not_found`; unknown conversations accepted empty as `"New chat"`; paginated `session.resume`; transient non-persisted thinking and reasoning-tag parsing; unsupported `voice.*`/unknown `analyser.*` -> `not_implemented` without `error` frame |
+| 2026-12-24 | Persistence fixes: tenant-scoped memory/settings/group/attachment persistence and idempotency (migration 012 adds attachment link ordering); strict memory paths (`invalid_path`), manifest validation (`invalid:manifest`) with verbatim preservation, missing reads all `not_found`, quota errors `quota_exceeded`; attachment MIME/extension validation and sanitized names, `too_large`/`size_mismatch`/`attachment_in_use`/`attachment_not_found`, atomic group message linking with `{ ref, kind, name, url }` in `group.turn`/`group.transcript` (including `clientMsgId`), `GROUP_MAX_MEMBERS` with `group_full`, host/admin rules (`member_changes_host_only`), group routine frames reject `not_implemented` only, authenticated `GET /v1/attachments/:ref` download with Tauri CORS, staged cleanup TTL, dynamic WS/Express payload limits, settings photo save/clear/oversize/conflict broadcast semantics, and ack `internal_error` on handler exceptions |

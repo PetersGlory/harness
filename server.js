@@ -12,21 +12,32 @@ const adminRoutes = require("./routes/adminRoutes");
 const agentRoutes = require("./routes/agentRoutes");
 const policyRoutes = require("./routes/policyRoutes");
 const analyserRoutes = require("./routes/analyserRoutes");
+const attachmentRoutes = require("./routes/attachmentRoutes");
 const authController = require("./controllers/userControllers/authController");
 const { attachGateway } = require("./gateway/server");
 const { completeChat } = require("./gateway/ollama");
 const routineScheduler = require("./services/routineScheduler");
+const attachmentCleanup = require("./services/attachmentCleanup");
 const { verifyAccess } = require("./utils/jwt");
+const { EXPRESS_JSON_LIMIT } = require("./utils/limits");
 
 function createApp() {
   const app = express();
 
-  app.use(express.json({ limit: "5mb" }));
+  app.use(express.json({ limit: EXPRESS_JSON_LIMIT }));
+  const allowedOrigins = new Set([
+    ...(process.env.ALLOWED_ORIGINS
+      ? process.env.ALLOWED_ORIGINS.split(",").map((o) => o.trim()).filter(Boolean)
+      : []),
+    "tauri://localhost",
+    "http://tauri.localhost",
+  ]);
   app.use(
     cors({
-      origin: process.env.ALLOWED_ORIGINS
-        ? process.env.ALLOWED_ORIGINS.split(",").map((o) => o.trim()).filter(Boolean)
-        : false,
+      origin(origin, callback) {
+        if (!origin || allowedOrigins.has(origin)) return callback(null, true);
+        return callback(null, false);
+      },
     })
   );
 
@@ -63,6 +74,7 @@ function createApp() {
   app.use("/v1/agent", agentRoutes);
   app.use("/v1/policies", policyRoutes);
   app.use("/v1/analyser", analyserRoutes);
+  app.use("/v1/attachments", attachmentRoutes);
 
   return app;
 }
@@ -71,11 +83,15 @@ function start(port = process.env.PORT || 3000) {
   const app = createApp();
   const httpServer = http.createServer(app);
   attachGateway(httpServer);
-  httpServer.on("close", () => routineScheduler.stop());
+  httpServer.on("close", () => {
+    routineScheduler.stop();
+    attachmentCleanup.stop();
+  });
 
   return new Promise((resolve) => {
     httpServer.listen(port, () => {
       routineScheduler.start();
+      attachmentCleanup.start();
       resolve({ app, httpServer });
     });
   });

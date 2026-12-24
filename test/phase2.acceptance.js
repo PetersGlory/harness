@@ -187,16 +187,18 @@ test("phase 2 acceptance", { timeout: 60000 }, async (t) => {
     );
     assert.ok(conflictAck);
 
-    // memory read of a missing file is lazily empty
-    send(ws1, "memory.read", { file: "memory.md", requestId: uuid() });
-    const emptyMemory = await c1.waitFor(
-      (f) =>
-        f.type === "memory.state" &&
-        f.payload.file === "memory.md" &&
-        f.payload.version === 0
+    // memory read of a missing file returns not_found
+    const missingMemoryReq = uuid();
+    send(ws1, "memory.read", { file: "memory.md", requestId: missingMemoryReq });
+    const missingMemoryAck = await c1.waitFor(
+      (f) => f.type === "ack" && f.payload.refId && f.payload.detail === "not_found"
     );
-    assert.strictEqual(emptyMemory.payload.content, "");
-    assert.strictEqual(emptyMemory.payload.sha256, EMPTY_SHA256);
+    assert.ok(missingMemoryAck);
+    assert.ok(
+      !c1.frames.some(
+        (f) => f.type === "memory.state" && f.payload.file === "memory.md" && f.payload.version === 0
+      )
+    );
 
     // memory save syncs across devices
     send(ws1, "memory.save", {

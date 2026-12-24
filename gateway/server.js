@@ -5,9 +5,10 @@ const { handleMessage, sendFrame } = require("./handlers");
 const settingsModel = require("../models/settingsModel");
 const registry = require("./registry");
 const taskRunner = require("../services/taskRunner");
+const { WS_MAX_PAYLOAD } = require("../utils/limits");
 
 function attachGateway(httpServer) {
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: WS_MAX_PAYLOAD });
 
   httpServer.on("upgrade", (req, socket, head) => {
     let url;
@@ -57,7 +58,7 @@ function attachGateway(httpServer) {
     );
 
     settingsModel
-      .get(ctx.userId)
+      .get(ctx.userId, ctx.tenantId)
       .then(({ doc, version }) => {
         if (ws.readyState === 1) {
           return sendFrame(ctx, "settings.updated", { ...doc, version });

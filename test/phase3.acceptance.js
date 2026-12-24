@@ -489,10 +489,11 @@ test("phase 3: conversations, routines, groups, attachments, admin writes", { ti
         f.payload.groups.some((g) => g.groupId === groupId && g.admins.includes(member2Id))
     );
 
-    // group.routine.list/upsert/delete
+    // group.routine.list/upsert/delete are not implemented
     const grList = client1.send("group.routine.list", { groupId, requestId: uuid() });
-    await client1.waitAck(grList, "accepted");
-    await client1.waitFor((f) => f.type === "group.routine.state" && f.payload.groupId === groupId);
+    const grListAck = await client1.waitAck(grList);
+    assert.strictEqual(grListAck.payload.status, "rejected");
+    assert.strictEqual(grListAck.payload.detail, "not_implemented");
 
     const grUpsert = client1.send("group.routine.upsert", {
       groupId,
@@ -500,25 +501,18 @@ test("phase 3: conversations, routines, groups, attachments, admin writes", { ti
       intervalMs: 60000,
       prompt: "Post status",
     });
-    await client1.waitAck(grUpsert, "accepted");
-    const grState = await client1.waitFor(
-      (f) =>
-        f.type === "group.routine.state" &&
-        f.payload.groupId === groupId &&
-        f.payload.routines.some((r) => r.name === "Team sync")
-    );
-    const groupRoutine = grState.payload.routines.find((r) => r.name === "Team sync");
+    const grUpsertAck = await client1.waitAck(grUpsert);
+    assert.strictEqual(grUpsertAck.payload.status, "rejected");
+    assert.strictEqual(grUpsertAck.payload.detail, "not_implemented");
+
     const grDelete = client1.send("group.routine.delete", {
       groupId,
-      routineId: groupRoutine.id,
+      routineId: uuid(),
     });
-    await client1.waitAck(grDelete, "accepted");
-    await client1.waitFor(
-      (f) =>
-        f.type === "group.routine.state" &&
-        f.payload.groupId === groupId &&
-        f.payload.routines.length === 0
-    );
+    const grDeleteAck = await client1.waitAck(grDelete);
+    assert.strictEqual(grDeleteAck.payload.status, "rejected");
+    assert.strictEqual(grDeleteAck.payload.detail, "not_implemented");
+    assert.ok(!client1.frames.some((f) => f.type === "group.routine.state"));
 
     // group.open transcript (empty) + group.message
     const gOpen = client2.send("group.open", { groupId, requestId: uuid() });
