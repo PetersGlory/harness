@@ -9,10 +9,55 @@ const registry = require("../gateway/registry");
 const { broadcastToUser } = require("../gateway/broadcast");
 const policyEngine = require("./policyEngine");
 const toolRegistry = require("./toolRegistry");
+const { completeChat } = require("../gateway/ollama");
 
 const APPROVAL_TTL_MS = Number(process.env.APPROVAL_TTL_MS || 60000);
 const TOOL_TTL_MS = Number(process.env.TOOL_TTL_MS || 120000);
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
+const NO_TOOL_MATCH_TEXT =
+  "I couldn't match that request to an available action. Try naming the action you want, or include the tool name explicitly.";
+
+const TOOL_SPECS = {
+  "system.info": {
+    description: "Get basic information about the user's computer (platform, architecture, hostname, uptime).",
+    parameters: {
+      type: "object",
+      properties: {},
+    },
+  },
+  "file.read": {
+    description: "Read a file from the user's desktop by path.",
+    parameters: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Path to the file to read." },
+      },
+      required: ["path"],
+    },
+  },
+  "file.write": {
+    description: "Write text content to a file on the user's desktop.",
+    parameters: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Path to the file to write." },
+        content: { type: "string", description: "Text content to write." },
+      },
+      required: ["path", "content"],
+    },
+  },
+  "system.notify": {
+    description: "Show a desktop notification to the user.",
+    parameters: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "Notification title." },
+        body: { type: "string", description: "Notification body." },
+      },
+      required: ["title"],
+    },
+  },
+};
 
 const approvals = new Map();
 const toolCalls = new Map();
@@ -72,6 +117,67 @@ function detectTools(text, explicitTool) {
   }
 
   return [];
+}
+
+function buildToolDefinitions() {
+  return toolRegistry.names().map((name) => ({
+    type: "function",
+    function: {
+      name,
+      description: TOOL_SPECS[name]?.description || name,
+      parameters: TOOL_SPECS[name]?.parameters || { type: "object", properties: {} },
+    },
+  }));
+}
+
+function normalizeToolCall(toolCall) {
+  if (!toolCall || typeof toolCall !== "object") return null;
+  const fn = toolCall.function && typeof toolCall.function === "object" ? toolCall.function : toolCall;
+  const name = fn.name;
+  if (typeof name !== "string" || !toolRegistry.isKnown(name)) return null;
+  let args = fn.arguments ?? fn.params ?? {};
+  if (typeof args === "string") {
+    try {
+      args = JSON.parse(args);
+    } catch {
+      args = {};
+    }
+  }
+  if (!args || typeof args !== "object" || Array.isArray(args)) args = {};
+  return { name, params: args };
+}
+
+async function suggestToolSpecs({ text, system }) {
+  const toolPrompt = [
+    "You are in Act mode.",
+    "Choose a tool only when it is needed to perform the user's request.",
+    "When a tool is needed, call exactly the matching tool with valid JSON arguments.",
+    "When no tool is needed, do not call a tool; instead reply with one short sentence explaining what you can help with.",
+  ].join(" ");
+  const fullSystem = typeof system === "string" && system.trim()
+    ? `${system}\n\n${toolPrompt}`
+    : toolPrompt;
+  try {
+    const result = await completeChat({
+      message: text,
+      system: fullSystem,
+      tools: buildToolDefinitions(),
+      think: false,
+    });
+    const specs = [];
+    for (const call of result.toolCalls || []) {
+      const spec = normalizeToolCall(call);
+      if (spec) specs.push(spec);
+    }
+    const explanation =
+      !specs.length && typeof result.content === "string" && result.content.trim()
+        ? result.content.trim().slice(0, 1000)
+        : "";
+    return { specs, explanation };
+  } catch (err) {
+    console.error("tool selection failed", err.message);
+    return { specs: [], explanation: "" };
+  }
 }
 
 async function isDeviceAwake(userId) {
@@ -286,8 +392,12 @@ async function completeTask(task, status, detail, { skipMessage = false } = {}) 
   }
 }
 
-async function runTask(task, specs, { text }) {
+async function runTask(task, specs, { text, explanation }) {
   try {
+    if (!specs.length) {
+      await completeTask(task, "completed", explanation || NO_TOOL_MATCH_TEXT);
+      return;
+    }
     const policy = await policyModel.effective(task.tenant_id || (await tenantOf(task)));
     for (const spec of specs) {
       const decision = policyEngine.evaluate(policy, spec.name);
@@ -327,8 +437,27 @@ async function tenantOf(task) {
   return rows[0] ? rows[0].tenant_id : null;
 }
 
-async function startTask({ userId, tenantId, conversationId, text, mode, title, tool }) {
-  const specs = detectTools(text, tool);
+async function startTask({
+  userId,
+  tenantId,
+  conversationId,
+  text,
+  mode,
+  title,
+  tool,
+  specs: providedSpecs,
+  explanation,
+  system,
+}) {
+  let specs = Array.isArray(providedSpecs) ? providedSpecs : detectTools(text, tool);
+  let resolvedExplanation = explanation || "";
+  if (!specs.length && providedSpecs === undefined && (!tool || !tool.name)) {
+    if (process.env.ACT_TOOL_CALLING !== "false") {
+      const suggested = await suggestToolSpecs({ text, system });
+      specs = suggested.specs;
+      resolvedExplanation = suggested.explanation;
+    }
+  }
   const task = await createTask({
     userId,
     conversationId,
@@ -339,18 +468,28 @@ async function startTask({ userId, tenantId, conversationId, text, mode, title, 
   });
   if (!tenantId) tenantId = await tenantOf(task);
   task.tenant_id = tenantId;
-  runTask(task, specs, { text }).catch((err) => {
+  runTask(task, specs, { text, explanation: resolvedExplanation }).catch((err) => {
     console.error("task run failed", err.message);
   });
   return { task, specs };
 }
 
 async function startFromRest({ userId, tenantId, conversationId, text, mode, tool }) {
-  const specs = detectTools(text, tool);
+  let specs = detectTools(text, tool);
+  let explanation = "";
+  if (!specs.length && (!tool || !tool.name) && String(text || "").trim()) {
+    if (process.env.ACT_TOOL_CALLING !== "false") {
+      const suggested = await suggestToolSpecs({ text });
+      specs = suggested.specs;
+      explanation = suggested.explanation;
+    }
+  }
   if (!specs.length) {
     const task = await createTask({ userId, conversationId, text, mode, specs });
     task.tenant_id = tenantId;
-    await completeTask(task, "completed", "No tools were requested.", { skipMessage: !conversationId });
+    await completeTask(task, "completed", explanation || "No tools were requested.", {
+      skipMessage: !conversationId,
+    });
     return task;
   }
   const { task } = await startTask({
@@ -360,6 +499,8 @@ async function startFromRest({ userId, tenantId, conversationId, text, mode, too
     text,
     mode,
     tool,
+    specs,
+    explanation,
   });
   return task;
 }
@@ -453,6 +594,7 @@ async function hasActiveConversation(userId, conversationId) {
 
 module.exports = {
   detectTools,
+  suggestToolSpecs,
   createTask,
   startTask,
   startFromRest,

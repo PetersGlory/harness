@@ -408,7 +408,7 @@ const supportLogin = route(async (req, res) => {
   return res.json({ handoffToken, launchUrl, expiresAt });
 });
 
-function validateModeInput({ name, description, triggers }) {
+function validateModeInput({ name, description, triggers, instructions, enabled }) {
   if (!isNonEmptyString(name)) return "name is required";
   if (name.length > 255) return "name is too long";
   if (description !== undefined && typeof description !== "string") {
@@ -420,12 +420,21 @@ function validateModeInput({ name, description, triggers }) {
   ) {
     return "triggers must be an array of strings";
   }
+  if (instructions !== undefined && typeof instructions !== "string") {
+    return "instructions must be a string";
+  }
+  if (typeof instructions === "string" && instructions.length > 20000) {
+    return "instructions are too long";
+  }
+  if (enabled !== undefined && typeof enabled !== "boolean") {
+    return "enabled must be a boolean";
+  }
   return null;
 }
 
 const createMode = route(async (req, res) => {
-  const { name, description, triggers } = req.body || {};
-  const error = validateModeInput({ name, description, triggers });
+  const { name, description, triggers, instructions, enabled } = req.body || {};
+  const error = validateModeInput({ name, description, triggers, instructions, enabled });
   if (error) return res.status(400).json({ error });
   const mode = await modeModel.create({
     id: uuid(),
@@ -433,6 +442,8 @@ const createMode = route(async (req, res) => {
     name: name.trim(),
     description,
     triggers: triggers || [],
+    instructions: instructions || "",
+    enabled: enabled === undefined ? true : enabled,
   });
   await audit({
     tenantId: req.params.tenantId,
@@ -448,17 +459,21 @@ const updateMode = route(async (req, res) => {
   const { tenantId, modeId } = req.params;
   const existing = await modeModel.get(tenantId, modeId);
   if (!existing) return res.status(404).json({ error: "Mode not found" });
-  const { name, description, triggers } = req.body || {};
+  const { name, description, triggers, instructions, enabled } = req.body || {};
   const error = validateModeInput({
     name: name === undefined ? existing.name : name,
     description,
     triggers,
+    instructions,
+    enabled,
   });
   if (error) return res.status(400).json({ error });
   const mode = await modeModel.update(tenantId, modeId, {
     name: name === undefined ? undefined : name.trim(),
     description,
     triggers,
+    instructions,
+    enabled,
   });
   await audit({
     tenantId,

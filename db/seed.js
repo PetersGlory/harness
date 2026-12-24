@@ -26,7 +26,7 @@ async function ensureUser({ tenantId, email, password, displayName, role }) {
   return { id, tenant_id: tenantId, email, display_name: displayName, role };
 }
 
-async function ensureMode(tenantId, name, description, triggers) {
+async function ensureMode(tenantId, name, description, triggers, instructions, enabled = true) {
   const rows = await query(
     "SELECT * FROM modes WHERE tenant_id = ? AND name = ? LIMIT 1",
     [tenantId, name]
@@ -34,8 +34,8 @@ async function ensureMode(tenantId, name, description, triggers) {
   if (rows[0]) return rows[0];
   const id = uuid();
   await query(
-    "INSERT INTO modes (id, tenant_id, name, description, triggers_json) VALUES (?, ?, ?, ?, ?)",
-    [id, tenantId, name, description, JSON.stringify(triggers || [])]
+    "INSERT INTO modes (id, tenant_id, name, description, triggers_json, instructions, enabled) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    [id, tenantId, name, description, JSON.stringify(triggers || []), instructions || "", enabled ? 1 : 0]
   );
   return { id, name };
 }
@@ -73,8 +73,27 @@ async function run() {
     role: "member",
   });
 
-  await ensureMode(tenant.id, "Ask", "Answer questions without taking actions", ["question"]);
-  await ensureMode(tenant.id, "Act", "Plan and perform desktop actions", ["do", "run"]);
+  await ensureMode(
+    tenant.id,
+    "Summarise",
+    "Condense long content into key points",
+    ["summarize", "summarise", "summary"],
+    "Focus on the most important facts, decisions, and action items. Keep the summary concise and structured."
+  );
+  await ensureMode(
+    tenant.id,
+    "Document Review",
+    "Review documents for risks and open questions",
+    ["review", "analyse", "analyze", "document"],
+    "Read the supplied material carefully, call out risks and gaps, and list concrete questions or next steps."
+  );
+  await ensureMode(
+    tenant.id,
+    "Plan",
+    "Turn a goal into a clear, ordered plan",
+    ["plan", "steps", "roadmap"],
+    "Break the request into clear, ordered steps with dependencies and a practical first action."
+  );
   const policy = await ensurePolicy(tenant.id);
 
   console.log("seeded tenant", tenant.id);

@@ -183,7 +183,7 @@ test("phase 2 acceptance", { timeout: 60000 }, async (t) => {
       (f) =>
         f.type === "ack" &&
         f.payload.status === "rejected" &&
-        f.payload.detail === "conflict"
+        f.payload.detail === "version_conflict"
     );
     assert.ok(conflictAck);
 

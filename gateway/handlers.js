@@ -10,13 +10,16 @@ const groupModel = require("../models/groupModel");
 const userModel = require("../models/userModel");
 const usageModel = require("../models/usageModel");
 const attachmentModel = require("../models/attachmentModel");
+const policyModel = require("../models/policyModel");
 const { audit } = require("../utils/audit");
 const { broadcastToUser } = require("./broadcast");
 const routineRunner = require("../services/routineRunner");
 const routineScheduler = require("../services/routineScheduler");
 const taskRunner = require("../services/taskRunner");
 const analyserRunner = require("../services/analyserRunner");
-const { streamChatParts } = require("./ollama");
+const policyEngine = require("../services/policyEngine");
+const attachmentText = require("../services/attachmentText");
+const { streamChatParts, completeChat } = require("./ollama");
 
 const EMPTY_SHA256 = crypto.createHash("sha256").update("").digest("hex");
 const OLLAMA_THINK = process.env.OLLAMA_THINK === "true";
@@ -41,6 +44,23 @@ const SETTINGS_FIELDS = [
   "username",
   "photo",
 ];
+const SETTINGS_TONES = new Set([
+  "warm",
+  "balanced",
+  "neutral",
+  "professional",
+  "friendly",
+  "formal",
+  "casual",
+  "concise",
+  "direct",
+  "playful",
+  "precise",
+  "supportive",
+  "inspiring",
+]);
+const SETTINGS_THEMES = new Set(["system", "light", "dark", "auto"]);
+const LANGUAGE_RE = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/;
 
 function isValidMemoryPath(file) {
   if (typeof file !== "string" || !MEMORY_PATH_RE.test(file)) return false;
@@ -53,18 +73,24 @@ function isValidMemoryPath(file) {
   return id !== "." && id !== "..";
 }
 
+const NON_PERSISTENT_FRAME_TYPES = new Set(["agent.thinking.delta"]);
+
 async function sendFrame(ctx, type, payload) {
   if (!ctx.ws || ctx.ws.readyState !== 1) return null;
   const envelope = build(type, payload);
-  const seq = await chatModel.appendEvent({
-    userId: ctx.userId,
-    envelopeId: envelope.id,
-    type,
-    payload: envelope.payload,
-    ts: envelope.ts,
-  });
-  envelope.seq = seq;
-  ctx.connSeq = seq;
+  if (NON_PERSISTENT_FRAME_TYPES.has(type)) {
+    envelope.seq = Number(ctx.connSeq) || 0;
+  } else {
+    const seq = await chatModel.appendEvent({
+      userId: ctx.userId,
+      envelopeId: envelope.id,
+      type,
+      payload: envelope.payload,
+      ts: envelope.ts,
+    });
+    envelope.seq = seq;
+    ctx.connSeq = seq;
+  }
   ctx.ws.send(JSON.stringify(envelope));
   return envelope;
 }
@@ -79,19 +105,70 @@ async function sendError(ctx, code, message, retryable = false) {
   return sendFrame(ctx, "error", { code, message, retryable: Boolean(retryable) });
 }
 
-async function runChat(ctx, { conversationId, messageId, text, ts }) {
+function buildModeSystemPrompt(modes) {
+  const active = (modes || []).filter(
+    (mode) => mode && typeof mode.instructions === "string" && mode.instructions.trim()
+  );
+  if (!active.length) return "";
+  return [
+    "Follow the selected mode instructions for this reply:",
+    ...active.map((mode) => `## ${mode.name}\n${mode.instructions.trim()}`),
+  ].join("\n\n");
+}
+
+async function resolveSelectedModes(tenantId, skillIds) {
+  if (!Array.isArray(skillIds)) return [];
+  const ids = [];
+  const seen = new Set();
+  for (const skillId of skillIds.slice(0, 12)) {
+    if (typeof skillId !== "string" || !skillId || skillId.length > 64 || seen.has(skillId)) {
+      continue;
+    }
+    seen.add(skillId);
+    ids.push(skillId);
+  }
+  const modes = [];
+  for (const id of ids) {
+    const mode = await modeModel.get(tenantId, id);
+    if (mode && mode.enabled !== false) modes.push(mode);
+  }
+  return modes;
+}
+
+async function attachmentContextForMessage(messageId, userId) {
+  const rows = await attachmentModel.listByMessageIds([messageId], userId);
+  return attachmentText.buildAttachmentPrompt(rows);
+}
+
+async function runChat(ctx, { conversationId, messageId, text, ts, system, attachmentContext }) {
   const controller = new AbortController();
   ctx.streams.set(messageId, controller);
   const messageTs = Number(ts) || Date.now();
   let full = "";
   let answerStarted = false;
+  const noticePrefix = attachmentContext?.noticePrefix || "";
+  const promptText = attachmentContext?.promptSection
+    ? `${text}\n\n${attachmentContext.promptSection}`
+    : text;
 
   try {
+    if (noticePrefix) {
+      full += noticePrefix;
+      await sendFrame(ctx, "agent.message.delta", {
+        conversationId,
+        messageId,
+        text: noticePrefix,
+        ts: messageTs,
+      });
+    }
+
     for await (const part of streamChatParts({
-      message: text,
+      message: promptText,
+      system,
       signal: controller.signal,
       think: OLLAMA_THINK,
     })) {
+      if (part.type === "tool_call") continue;
       if (part.type === "thinking") {
         if (answerStarted) continue;
         await sendFrame(ctx, "agent.thinking.delta", {
@@ -185,37 +262,45 @@ async function handleUserMessage(ctx, envelope) {
     throw err;
   }
   await attachmentModel.linkMany(ctx.userId, attachments, userMessageId);
-  await incrementModeUsage(ctx.userId, skillIds);
+  const selectedModes = await resolveSelectedModes(ctx.tenantId, skillIds);
+  await incrementModeUsage(ctx.userId, selectedModes);
+  const system = buildModeSystemPrompt(selectedModes);
 
   if (mode === "act") {
-    const { task, specs } = await taskRunner.startTask({
+    let attachmentContext = null;
+    try {
+      attachmentContext = await attachmentContextForMessage(userMessageId, ctx.userId);
+    } catch (err) {
+      console.error("attachment extraction failed", err.message);
+    }
+    let specs = taskRunner.detectTools(text, tool);
+    let explanation = "";
+    if (!specs.length && process.env.ACT_TOOL_CALLING !== "false") {
+      const promptText = attachmentContext?.promptSection
+        ? `${text}\n\n${attachmentContext.promptSection}`
+        : text;
+      const suggested = await taskRunner.suggestToolSpecs({ text: promptText, system });
+      specs = suggested.specs;
+      explanation = suggested.explanation;
+    }
+    if (!specs.length) {
+      explanation =
+        (attachmentContext?.noticePrefix || "") +
+        (explanation ||
+          "I couldn't match that request to an available action. Try naming the action you want, or include the tool name explicitly.");
+    }
+    await taskRunner.startTask({
       userId: ctx.userId,
       tenantId: ctx.tenantId,
       conversationId: conversation.id,
       text,
       mode: "act",
       tool,
+      specs,
+      explanation,
+      system,
     });
     await ack(ctx, envelope.id, "accepted");
-    if (specs.length) return;
-
-    const assistantId = uuid();
-    const assistant = await chatModel.addMessage({
-      id: assistantId,
-      conversationId: conversation.id,
-      role: "assistant",
-      text: "",
-      senderId: null,
-      clientMsgId: null,
-    });
-    runChat(ctx, {
-      conversationId: conversation.id,
-      messageId: assistant.id,
-      text,
-      ts: assistant.createdAt,
-    })
-      .then(() => taskRunner.completeSimpleTask(task, "Completed."))
-      .catch((err) => console.error("act chat failed", err.message));
     return;
   }
 
@@ -229,38 +314,55 @@ async function handleUserMessage(ctx, envelope) {
     clientMsgId: null,
   });
 
+  let attachmentContext = null;
+  try {
+    attachmentContext = await attachmentContextForMessage(userMessageId, ctx.userId);
+  } catch (err) {
+    console.error("attachment extraction failed", err.message);
+  }
+
   await ack(ctx, envelope.id, "accepted");
   runChat(ctx, {
     conversationId: conversation.id,
     messageId: assistant.id,
     text,
     ts: assistant.createdAt,
+    system,
+    attachmentContext,
   });
 }
 
 async function handleResume(ctx, envelope) {
-  const lastSeq = Number(envelope.payload?.lastSeq) || 0;
-  const rows = await chatModel.eventsAfter(ctx.userId, lastSeq);
-  for (const row of rows) {
-    if (ctx.ws.readyState !== 1) break;
-    let payload = {};
-    try {
-      payload = JSON.parse(row.payload_json || "{}");
-    } catch {
-      payload = {};
+  const PAGE_SIZE = 500;
+  let cursor = Number(envelope.payload?.lastSeq) || 0;
+  while (true) {
+    const rows = await chatModel.eventsAfter(ctx.userId, cursor, PAGE_SIZE);
+    if (!rows.length) break;
+    for (const row of rows) {
+      const seq = Number(row.id);
+      if (seq > cursor) cursor = seq;
+      if (ctx.ws.readyState !== 1) break;
+      let payload = {};
+      try {
+        payload = JSON.parse(row.payload_json || "{}");
+      } catch {
+        payload = {};
+      }
+      ctx.ws.send(
+        JSON.stringify({
+          v: "1",
+          channel: "desktop",
+          id: row.envelope_id,
+          seq,
+          ts: Number(row.ts),
+          type: row.type,
+          payload,
+          signature: "",
+        })
+      );
     }
-    ctx.ws.send(
-      JSON.stringify({
-        v: "1",
-        channel: "desktop",
-        id: row.envelope_id,
-        seq: Number(row.id),
-        ts: Number(row.ts),
-        type: row.type,
-        payload,
-        signature: "",
-      })
-    );
+    ctx.connSeq = Math.max(Number(ctx.connSeq) || 0, cursor);
+    if (rows.length < PAGE_SIZE || ctx.ws.readyState !== 1) break;
   }
   await ack(ctx, envelope.id, "accepted");
 }
@@ -272,16 +374,14 @@ async function handleConversationOpen(ctx, envelope) {
     return;
   }
   const conversation = await chatModel.getConversation(ctx.userId, conversationId);
-  if (!conversation) {
-    await ack(ctx, envelope.id, "rejected", "not_found");
-    return;
-  }
-  const messages = await chatModel.listMessages(conversationId, ctx.userId);
+  const messages = conversation
+    ? await chatModel.listMessages(conversationId, ctx.userId)
+    : [];
   await ack(ctx, envelope.id, "accepted");
   await sendFrame(ctx, "conversation.transcript", {
     requestId: envelope.payload?.requestId,
     conversationId,
-    title: conversation.title,
+    title: conversation ? conversation.title : "New chat",
     messages,
   });
 }
@@ -293,16 +393,14 @@ async function handleConversationHistory(ctx, envelope) {
     return;
   }
   const conversation = await chatModel.getConversation(ctx.userId, conversationId);
-  if (!conversation) {
-    await ack(ctx, envelope.id, "rejected", "not_found");
-    return;
-  }
-  const messages = await chatModel.listMessages(conversationId, ctx.userId);
+  const messages = conversation
+    ? await chatModel.listMessages(conversationId, ctx.userId)
+    : [];
   await ack(ctx, envelope.id, "accepted");
   await sendFrame(ctx, "conversation.history", {
     requestId: envelope.payload?.requestId,
     conversationId,
-    title: conversation.title,
+    title: conversation ? conversation.title : "New chat",
     messages,
   });
 }
@@ -398,16 +496,45 @@ async function handleTaskRequest(ctx, envelope) {
     throw err;
   }
   await attachmentModel.linkMany(ctx.userId, attachments, userMessageId);
-  await incrementModeUsage(ctx.userId, skillIds);
+  const selectedModes = await resolveSelectedModes(ctx.tenantId, skillIds);
+  await incrementModeUsage(ctx.userId, selectedModes);
+  const system = buildModeSystemPrompt(selectedModes);
+
+  let attachmentContext = null;
+  try {
+    attachmentContext = await attachmentContextForMessage(userMessageId, ctx.userId);
+  } catch (err) {
+    console.error("attachment extraction failed", err.message);
+  }
+  let specs = taskRunner.detectTools(text, tool);
+  let explanation = "";
+  const taskMode = mode || "act";
+  if (!specs.length && taskMode !== "ask" && process.env.ACT_TOOL_CALLING !== "false") {
+    const promptText = attachmentContext?.promptSection
+      ? `${text}\n\n${attachmentContext.promptSection}`
+      : text;
+    const suggested = await taskRunner.suggestToolSpecs({ text: promptText, system });
+    specs = suggested.specs;
+    explanation = suggested.explanation;
+  }
+  if (!specs.length) {
+    explanation =
+      (attachmentContext?.noticePrefix || "") +
+      (explanation ||
+        "I couldn't match that request to an available action. Try naming the action you want, or include the tool name explicitly.");
+  }
 
   const { task } = await taskRunner.startTask({
     userId: ctx.userId,
     tenantId: ctx.tenantId,
     conversationId: conversation.id,
     text,
-    mode: mode || "act",
+    mode: taskMode,
     title,
     tool,
+    specs,
+    explanation,
+    system,
   });
   await ack(ctx, envelope.id, "accepted");
   await sendFrame(ctx, "task.accepted", { taskId: task.id, status: task.status });
@@ -849,17 +976,30 @@ async function handleGroupSetAdmin(ctx, envelope) {
   await broadcastGroupList(ctx.tenantId, groupId);
 }
 
-async function runGroupChat(ctx, group, messageId, text) {
+async function runGroupChat(ctx, group, messageId, text, { system, attachmentContext } = {}) {
   const controller = new AbortController();
   ctx.streams.set(messageId, controller);
   let full = "";
+  const noticePrefix = attachmentContext?.noticePrefix || "";
+  const promptText = attachmentContext?.promptSection
+    ? `${text}\n\n${attachmentContext.promptSection}`
+    : text;
   try {
+    if (noticePrefix) {
+      full += noticePrefix;
+      await broadcastGroupEvent(group, "group.message.delta", {
+        groupId: group.id,
+        messageId,
+        text: noticePrefix,
+      });
+    }
     for await (const part of streamChatParts({
-      message: text,
+      message: promptText,
+      system,
       signal: controller.signal,
       think: OLLAMA_THINK,
     })) {
-      if (part.type === "thinking") continue;
+      if (part.type === "thinking" || part.type === "tool_call") continue;
       full += part.text;
       await broadcastGroupEvent(group, "group.message.delta", {
         groupId: group.id,
@@ -899,11 +1039,14 @@ async function runGroupChat(ctx, group, messageId, text) {
   }
 }
 
-async function incrementModeUsage(userId, skillIds) {
-  if (!Array.isArray(skillIds)) return;
-  for (const skillId of skillIds.slice(0, 12)) {
-    if (typeof skillId !== "string" || !skillId || skillId.length > 64) continue;
-    await usageModel.increment(userId, `mode:${skillId}`, 1);
+async function incrementModeUsage(userId, modes) {
+  if (!Array.isArray(modes)) return;
+  const seen = new Set();
+  for (const mode of modes.slice(0, 12)) {
+    const id = typeof mode === "string" ? mode : mode?.id;
+    if (typeof id !== "string" || !id || id.length > 64 || seen.has(id)) continue;
+    seen.add(id);
+    await usageModel.increment(userId, `mode:${id}`, 1);
   }
 }
 
@@ -953,7 +1096,9 @@ async function handleGroupMessage(ctx, envelope) {
     throw err;
   }
   await attachmentModel.linkMany(ctx.userId, attachments, msgId);
-  await incrementModeUsage(ctx.userId, skillIds);
+  const selectedModes = await resolveSelectedModes(ctx.tenantId, skillIds);
+  await incrementModeUsage(ctx.userId, selectedModes);
+  const system = buildModeSystemPrompt(selectedModes);
   await ack(ctx, envelope.id, "accepted");
 
   const ts = Date.now();
@@ -978,7 +1123,13 @@ async function handleGroupMessage(ctx, envelope) {
     role: "assistant",
     text: "",
   });
-  runGroupChat(ctx, group, assistantId, text).catch((err) =>
+  let attachmentContext = null;
+  try {
+    attachmentContext = await attachmentContextForMessage(msgId, ctx.userId);
+  } catch (err) {
+    console.error("group attachment extraction failed", err.message);
+  }
+  runGroupChat(ctx, group, assistantId, text, { system, attachmentContext }).catch((err) =>
     console.error("group chat failed", err.message)
   );
 }
@@ -1140,6 +1291,10 @@ async function handleMemoryRead(ctx, envelope) {
   }
 
   const row = await memoryModel.get(ctx.userId, ctx.tenantId, file);
+  if (!row && file !== "memory.md" && file !== "agent.md") {
+    await ack(ctx, envelope.id, "rejected", "not_found");
+    return;
+  }
   await ack(ctx, envelope.id, "accepted");
   await sendFrame(
     ctx,
@@ -1255,7 +1410,17 @@ async function handleAttachmentUpload(ctx, envelope) {
     await ack(ctx, envelope.id, "duplicate");
     return;
   }
-  const bytes = Buffer.from(data, "base64");
+
+  const compact = data.trim();
+  if (
+    !compact ||
+    compact.length % 4 !== 0 ||
+    !/^[A-Za-z0-9+/]+={0,2}$/.test(compact)
+  ) {
+    await ack(ctx, envelope.id, "rejected", "invalid_data");
+    return;
+  }
+  const bytes = Buffer.from(compact, "base64");
   if (!bytes.length) {
     await ack(ctx, envelope.id, "rejected", "invalid_data");
     return;
@@ -1264,21 +1429,25 @@ async function handleAttachmentUpload(ctx, envelope) {
     await ack(ctx, envelope.id, "rejected", "file_too_large");
     return;
   }
-  if (size !== undefined && size !== null && Number(size) !== bytes.length) {
-    await ack(ctx, envelope.id, "rejected", "size_mismatch");
+  if (size !== undefined && size !== null) {
+    const declared = Number(size);
+    if (!Number.isFinite(declared) || declared !== bytes.length) {
+      await ack(ctx, envelope.id, "rejected", "size_mismatch");
+      return;
+    }
+  }
+  const normalizedMime = attachmentText.normalizeMime(mime, name);
+  if (!attachmentText.isSupportedUploadMime(normalizedMime, name)) {
+    await ack(ctx, envelope.id, "rejected", "unsupported_type");
     return;
   }
-  const mimeValue =
-    typeof mime === "string" && mime.trim() && mime.length <= 128
-      ? mime.trim()
-      : "application/octet-stream";
   try {
     await attachmentModel.stage({
       id: uuid(),
       userId: ctx.userId,
       ref,
       name: name.trim(),
-      mime: mimeValue,
+      mime: normalizedMime,
       size: bytes.length,
       data: bytes,
     });
@@ -1287,57 +1456,116 @@ async function handleAttachmentUpload(ctx, envelope) {
       await ack(ctx, envelope.id, "duplicate");
       return;
     }
-    throw err;
+    console.error("attachment upload failed", err.message);
+    await ack(ctx, envelope.id, "rejected", "storage_error");
+    return;
   }
   await ack(ctx, envelope.id, "accepted");
 }
 
+function validateSettingsValue(field, value) {
+  if (value === null) return null;
+  if (typeof value !== "string") return `invalid:${field}`;
+  if (field === "agentName") {
+    if (!value.trim() || value.length > 255) return "invalid:agentName";
+    return null;
+  }
+  if (field === "tone") {
+    if (!SETTINGS_TONES.has(value.trim().toLowerCase())) return "invalid:tone";
+    return null;
+  }
+  if (field === "language") {
+    if (!LANGUAGE_RE.test(value.trim()) || value.length > 32) return "invalid:language";
+    return null;
+  }
+  if (field === "theme") {
+    if (!SETTINGS_THEMES.has(value.trim().toLowerCase())) return "invalid:theme";
+    return null;
+  }
+  if (field === "photo") {
+    if (value !== "" && Buffer.byteLength(value, "utf8") > SETTINGS_PHOTO_MAX_BYTES) {
+      return "invalid:photo";
+    }
+    if (!/^data:image\/[A-Za-z0-9.+-]+;base64,/.test(value) && value.length > 0) {
+      return "invalid:photo";
+    }
+    return null;
+  }
+  if (field === "voice") {
+    if (value.length > 128) return "invalid:voice";
+    return null;
+  }
+  if (field === "avatar") {
+    if (value.length > 4096) return "invalid:avatar";
+    return null;
+  }
+  if (field === "username") {
+    if (value.length > 255) return "invalid:username";
+    return null;
+  }
+  return null;
+}
+
 async function handleSettingsUpdate(ctx, envelope) {
   const payload = envelope.payload || {};
-  const baseVersion = Number(payload.baseVersion);
-  if (payload.baseVersion === undefined || payload.baseVersion === null || Number.isNaN(baseVersion)) {
-    await ack(ctx, envelope.id, "rejected", "base_version_required");
-    return;
-  }
+  try {
+    const baseVersion = Number(payload.baseVersion);
+    if (
+      payload.baseVersion === undefined ||
+      payload.baseVersion === null ||
+      payload.baseVersion === "" ||
+      !Number.isInteger(baseVersion) ||
+      baseVersion < 0
+    ) {
+      await ack(ctx, envelope.id, "rejected", "invalid:baseVersion");
+      return;
+    }
 
-  const patch = {};
-  for (const field of SETTINGS_FIELDS) {
-    if (!(field in payload)) continue;
-    const value = payload[field];
-    if (value === null) {
-      patch[field] = null;
-      continue;
+    const patch = {};
+    for (const field of SETTINGS_FIELDS) {
+      if (!(field in payload)) continue;
+      const value = payload[field];
+      const error = validateSettingsValue(field, value);
+      if (error) {
+        await ack(ctx, envelope.id, "rejected", error);
+        return;
+      }
+      if (value === null) patch[field] = null;
+      else if (field === "agentName" || field === "language" || field === "theme" || field === "tone") {
+        patch[field] = value.trim();
+      } else {
+        patch[field] = value;
+      }
     }
-    if (typeof value !== "string") {
-      await ack(ctx, envelope.id, "rejected", `invalid_${field}`);
-      return;
-    }
-    if (field === "photo" && Buffer.byteLength(value, "utf8") > SETTINGS_PHOTO_MAX_BYTES) {
-      await ack(ctx, envelope.id, "rejected", "photo_too_large");
-      return;
-    }
-    if (value.length > 4096) {
-      await ack(ctx, envelope.id, "rejected", `invalid_${field}`);
-      return;
-    }
-    patch[field] = value;
-  }
 
-  const result = await settingsModel.updateIfVersion(ctx.userId, baseVersion, patch);
-  if (result.conflict) {
-    await ack(ctx, envelope.id, "rejected", "conflict");
-    await sendFrame(ctx, "settings.updated", {
+    const policy = await policyModel.effective(ctx.tenantId, ctx.userId);
+    const locked = policyEngine.lockedSettings(policy?.document);
+    for (const field of Object.keys(patch)) {
+      if (locked.has(field)) {
+        await ack(ctx, envelope.id, "rejected", "policy_locked");
+        return;
+      }
+    }
+
+    const result = await settingsModel.updateIfVersion(ctx.userId, baseVersion, patch);
+    if (result.conflict) {
+      await ack(ctx, envelope.id, "rejected", "version_conflict");
+      await sendFrame(ctx, "settings.updated", {
+        ...result.doc,
+        version: result.version,
+      });
+      return;
+    }
+
+    await ack(ctx, envelope.id, "accepted");
+    await broadcastToUser(ctx.userId, "settings.updated", {
       ...result.doc,
       version: result.version,
     });
-    return;
+  } catch (err) {
+    console.error("settings update failed", err.message);
+    await ack(ctx, envelope.id, "rejected", "internal_error");
   }
-
-  await ack(ctx, envelope.id, "accepted");
-  await broadcastToUser(ctx.userId, "settings.updated", {
-    ...result.doc,
-    version: result.version,
-  });
 }
 
 async function handleAnalyserCancel(ctx, envelope) {
@@ -1431,13 +1659,23 @@ async function handleMessage(ctx, raw) {
       return handleSettingsUpdate(ctx, envelope);
     case "analyser.cancel":
       return handleAnalyserCancel(ctx, envelope);
-    default:
-      await ack(ctx, envelope.id, "rejected", "unsupported_type");
-      await sendError(
+    default: {
+      const optionalUnsupported =
+        envelope.type.startsWith("voice.") || envelope.type.startsWith("analyser.");
+      await ack(
         ctx,
-        "unsupported_type",
-        `Unsupported frame type: ${envelope.type}`
+        envelope.id,
+        "rejected",
+        optionalUnsupported ? "not_implemented" : "unsupported_type"
       );
+      if (!optionalUnsupported) {
+        await sendError(
+          ctx,
+          "unsupported_type",
+          `Unsupported frame type: ${envelope.type}`
+        );
+      }
+    }
   }
 }
 

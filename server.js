@@ -14,13 +14,9 @@ const policyRoutes = require("./routes/policyRoutes");
 const analyserRoutes = require("./routes/analyserRoutes");
 const authController = require("./controllers/userControllers/authController");
 const { attachGateway } = require("./gateway/server");
+const { completeChat } = require("./gateway/ollama");
 const routineScheduler = require("./services/routineScheduler");
 const { verifyAccess } = require("./utils/jwt");
-
-const OLLAMA_URL = process.env.OLLAMA_API_URL || "http://127.0.0.1:11434/api/chat";
-const OLLAMA_MODEL = process.env.OLLAMA_MODEL || "qwen3:8b";
-const OLLAMA_NUM_CTX = Number(process.env.OLLAMA_NUM_CTX) || 4096;
-const OLLAMA_TIMEOUT_MS = Number(process.env.OLLAMA_TIMEOUT_MS) || 240000;
 
 function createApp() {
   const app = express();
@@ -51,33 +47,8 @@ function createApp() {
         return res.status(400).json({ error: "Message is required" });
       }
 
-      const messages = [];
-      if (system && typeof system === "string") {
-        messages.push({ role: "system", content: system });
-      }
-      messages.push({ role: "user", content: message });
-
-      const r = await fetch(OLLAMA_URL, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        signal: AbortSignal.timeout(OLLAMA_TIMEOUT_MS),
-        body: JSON.stringify({
-          model: OLLAMA_MODEL,
-          messages,
-          stream: false,
-          think: false,
-          keep_alive: "30m",
-          options: { num_ctx: OLLAMA_NUM_CTX, temperature: 0.2 },
-        }),
-      });
-
-      if (!r.ok) {
-        const detail = await r.text().catch(() => "");
-        throw new Error(`Ollama ${r.status}: ${detail.slice(0, 300)}`);
-      }
-
-      const data = await r.json();
-      return res.json({ response: data.message?.content ?? "" });
+      const { response } = await completeChat({ message, system });
+      return res.json({ response });
     } catch (err) {
       console.error("chat failed:", err.message, err.cause || "");
       return res.status(500).json({ error: "AI service failed" });

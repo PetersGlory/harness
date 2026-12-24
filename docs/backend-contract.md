@@ -404,15 +404,21 @@ Group shape:
 
 | Method | Path | Body | Response |
 |---|---|---|---|
-| GET | `/tenants/:tenantId/modes` | - | array of `{ id, name, description, triggers[] }` |
+| GET | `/tenants/:tenantId/modes` | - | array of `{ id, name, description, triggers[], instructions, enabled }` |
 | GET | `/tenants/:tenantId/modes/usage` | - | `{ total, modes: [{ ...mode, usage }] }` |
-| POST | `/tenants/:tenantId/modes` | `{ name, description?, triggers? }` **step-up** | `201` mode |
-| PATCH | `/tenants/:tenantId/modes/:modeId` | `{ name?, description?, triggers? }` **step-up** | mode |
+| POST | `/tenants/:tenantId/modes` | `{ name, description?, triggers?, instructions?, enabled? }` **step-up** | `201` mode |
+| PATCH | `/tenants/:tenantId/modes/:modeId` | `{ name?, description?, triggers?, instructions?, enabled? }` **step-up** | mode |
 | DELETE | `/tenants/:tenantId/modes/:modeId` | - **step-up** | `{ ok: true }` |
 
-Mode usage counts message/task requests that include the mode id in
-`skillIds` (`usage_events.kind = "mode:<modeId>"`), summed across users in the
-tenant.
+- `instructions` is an optional string up to 20,000 characters (default `""`);
+  when a selected mode is enabled and has non-empty instructions, the gateway
+  appends it to the model system prompt as `## <mode name>\n<instructions>`.
+- `enabled` is an optional boolean (default `true`); disabled modes remain
+  listed in admin and `mode.list`, but are ignored by message/task requests.
+- Mode usage counts message/task requests that resolve to an enabled tenant
+  mode via `skillIds` (`usage_events.kind = "mode:<modeId>"`), summed across
+  users in the tenant. Unknown, duplicate, and disabled ids do not increment
+  usage.
 
 ### 4.6 Devices
 
@@ -500,7 +506,61 @@ approval:
 { "tools": ["system.info", "file.read"] }
 ```
 
-### 4.9 Audit
+Settings locks are part of the same policy document. Any of these forms locks
+the named settings fields for `settings.update`:
+
+```json
+{
+  "settings": { "lockedFields": ["tone", "photo"] },
+  "tools": { "allow": ["system.info"] }
+}
+```
+
+Aliases accepted at the document root: `settingsLockedFields`,
+`lockedSettings`, `lockedFields`, `lockedSettingsFields`, `settingsLocked`;
+nested under `settings`: `lockedFields`, `lockedSettings`, `locked`, `locks`;
+under `locks`: `settings`. Array entries are field names; object entries with
+truthy values are also accepted. An update touching a locked field is rejected
+with `policy_locked` even if it also has a stale `baseVersion`.
+
+### 4.9 Settings
+
+Per-user settings are stored lazily with a version. `GET` is not exposed over
+REST; the desktop reads and updates them through the WebSocket as
+`settings.updated` / `settings.update` (see section 5.5).
+
+Defaults (version 0, inserted on first read/update):
+
+```json
+{
+  "agentName": "Assistant",
+  "tone": "balanced",
+  "avatar": "default",
+  "voice": "system",
+  "language": "en",
+  "theme": "system",
+  "username": "",
+  "photo": null
+}
+```
+
+| Field | Validation |
+|---|---|
+| `agentName` | non-empty string, max 255 chars (`invalid:agentName`) |
+| `tone` | one of `warm, balanced, neutral, professional, friendly, formal, casual, concise, direct, playful, precise, supportive, inspiring` (case-insensitive, stored trimmed; `invalid:tone`) |
+| `avatar` | string, max 4096 chars (`invalid:avatar`) |
+| `voice` | string, max 128 chars (`invalid:voice`) |
+| `language` | `^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$`, max 32 chars (`invalid:language`) |
+| `theme` | one of `system, light, dark, auto` (case-insensitive, stored trimmed; `invalid:theme`) |
+| `username` | string, max 255 chars (`invalid:username`) |
+| `photo` | `null`, `""`, or `data:image/<type>;base64,...` within `SETTINGS_PHOTO_MAX_BYTES` UTF-8 bytes (`invalid:photo`) |
+
+A `null` field value resets the stored override to its default. `baseVersion`
+must be a non-negative integer (`invalid:baseVersion`). Validation runs before
+policy-lock and version checks; a stale version returns `version_conflict` and
+pushes the authoritative `settings.updated` state.
+
+### 4.10 Audit
 
 | Method | Path | Query | Response |
 |---|---|---|---|
@@ -539,7 +599,7 @@ On failure:
 
 Legacy rows with a null hash are skipped.
 
-### 4.10 Usage
+### 4.11 Usage
 
 | Method | Path | Query | Response |
 |---|---|---|---|
@@ -557,7 +617,7 @@ Series point shape:
 
 `bucketSec` is not implemented.
 
-### 4.11 CSV exports
+### 4.12 CSV exports
 
 Responses set:
 
@@ -598,7 +658,8 @@ Client and server use the same envelope:
 - Clients set `id` to a fresh UUID and may send `seq: 0`.
 - The server sets `seq` on outgoing frames.
 - `seq` is monotonic per **user event stream**, not per connection.
-- Outgoing frames are persisted to support replay.
+- Outgoing frames are persisted to support replay, except transient
+  `agent.thinking.delta` frames (never stored in `gateway_events`).
 - `signature` is currently always empty and not verified.
 
 ### 5.2 Resume
@@ -609,8 +670,9 @@ Send:
 { "type": "session.resume", "payload": { "lastSeq": 123 } }
 ```
 
-The server replays persisted events with `seq > lastSeq` for that user, then
-returns an `ack`.
+The server replays all persisted events with `seq > lastSeq` for that user in
+ascending `seq` order, paging through storage 500 events at a time, then returns
+an `ack`. `lastSeq` defaults to `0` when missing/invalid.
 
 ### 5.3 acks and errors
 
@@ -619,6 +681,11 @@ Every mutating frame should be acked:
 ```json
 { "type": "ack", "payload": { "refId": "<client envelope id>", "status": "accepted|duplicate|rejected", "detail": "optional" } }
 ```
+
+Common rejection details include `text_required`, `conversation_required`,
+`invalid:<field>`, `policy_locked`, `version_conflict`, `duplicate`,
+`file_too_large`, `size_mismatch`, `unsupported_type`, `not_implemented`, and
+`not_found`.
 
 Protocol/server errors:
 
@@ -648,44 +715,49 @@ device.state { state: "awake" }
 
 | Type | Payload | Notes |
 |---|---|---|
-| `session.resume` | `{ lastSeq }` | Replays missed events |
-| `conversation.open` | `{ conversationId, requestId? }` | Replies `conversation.transcript` with `title` and stored messages |
-| `conversation.history` | `{ conversationId, requestId? }` | Legacy alias; replies `conversation.history` with `title` and stored messages |
+| `session.resume` | `{ lastSeq }` | Replays persisted events with `seq > lastSeq` in ascending order (paginated) |
+| `conversation.open` | `{ conversationId, requestId? }` | Replies `conversation.transcript` with `title` and stored messages. Unknown conversations are accepted with `title: "New chat"` and `messages: []` |
+| `conversation.history` | `{ conversationId, requestId? }` | Legacy alias; same behavior as `conversation.open`, replying `conversation.history` |
 | `conversation.list` | `{ requestId? }` | Replies `conversation.state` (newest first, up to 100) |
 | `conversation.delete` | `{ conversationId }` | Deletes conversation + messages/attachments; broadcasts `conversation.deleted`. Rejected `"busy"` if an active task uses it |
-| `user.message` | `{ clientMsgId?, conversationId?, text, mode?: "ask"\|"act", tool?, attachments?, skillIds? }` | `clientMsgId` idempotent (`duplicate`); `attachments` link staged refs; `skillIds` increment mode usage |
+| `user.message` | `{ clientMsgId?, conversationId?, text, mode?: "ask"\|"act", tool?, attachments?, skillIds? }` | `clientMsgId` idempotent (`duplicate`); `attachments` link staged refs and contribute extracted text/notices; `skillIds` resolve enabled tenant modes for system instructions and usage |
 | `user.cancel` | `{ reason? }` | Aborts streams and cancels active tasks |
 | `device.state` | `{ state, name?, platform? }` | Also resumes `waiting_for_pc` tasks |
 | `routine.list` | `{ requestId? }` | Replies `routine.state` |
 | `routine.upsert` | `{ routineId?, name, intervalMs, prompt, paused? }` | Creates/updates personal routine, broadcasts `routine.state` |
 | `routine.delete` | `{ routineId }` | Deletes personal routine, broadcasts `routine.state` |
 | `routine.run_now` | `{ routineId, missedRunId?, groupId? }` | Group routines are not executed by the scheduler yet |
-| `mode.list` | `{ requestId? }` | Replies `mode.state` |
+| `mode.list` | `{ requestId? }` | Replies `mode.state` (all tenant modes, including disabled) |
 | `users.list` | `{ requestId? }` | Replies current user only |
-| `attachment.upload` | `{ ref, name, mime?, size?, data }` | `data` is base64; stages file, links via message `attachments: [{ ref }]`. Duplicate `ref` -> `duplicate`; > limit -> `file_too_large`; size mismatch -> `size_mismatch` |
+| `attachment.upload` | `{ ref, name, mime?, size?, data }` | `data` is base64; stages file, links via message `attachments: [{ ref }]`. Validation order: ref/name/data, base64, byte limit, declared size, MIME. Duplicate `ref` -> `duplicate`; > `ATTACHMENT_MAX_BYTES` -> `file_too_large`; `size` != decoded bytes -> `size_mismatch`; unsupported MIME/extension -> `unsupported_type`. Images/audio are stored but not content-extracted; text, PDF, DOCX, XLSX, PPTX are extracted on use |
 | `group.sync` | `{ requestId? }` | Replies `group.list` for current user's groups |
 | `group.open` | `{ groupId, requestId? }` | Replies `group.transcript` (members only) |
 | `group.create` | `{ groupId?, name }` | Caller becomes host; broadcasts `group.list` |
 | `group.add_member` | `{ groupId, email }` | Host/admin only; broadcasts `group.list`. Errors: `already_member`, `unknown_user` |
 | `group.remove_member` | `{ groupId, userId }` | Host/admin only; `host_cannot_be_removed`, `not_a_member`; broadcasts `group.list` |
 | `group.set_admin` | `{ groupId, userId, admin }` | Host/admin only; `host_is_admin`, `unchanged`, `not_a_member`; broadcasts `group.list` |
-| `group.message` | `{ groupId, clientMsgId?, text, skillIds?, attachments? }` | Members only; `clientMsgId` idempotent; broadcasts `group.turn`, then streams `group.message.delta`/`group.message.done` |
+| `group.message` | `{ groupId, clientMsgId?, text, skillIds?, attachments? }` | Members only; `clientMsgId` idempotent; `attachments` contribute extracted text/notices to that turn; `skillIds` resolve enabled modes for the reply; broadcasts `group.turn`, then streams `group.message.delta`/`group.message.done` |
 | `group.routine.list` | `{ groupId, requestId? }` | Members only; replies `group.routine.state` |
 | `group.routine.upsert` | `{ groupId, routineId?, name, intervalMs, prompt }` | Host/admin only; broadcasts `group.routine.state` |
 | `group.routine.delete` | `{ groupId, routineId }` | Host/admin only; broadcasts `group.routine.state` |
-| `memory.read` | `{ file, requestId? }` | Replies `memory.state` |
+| `memory.read` | `{ file, requestId? }` | Replies `memory.state`; missing `memory.md`/`agent.md` lazily return empty; any other missing file (including `documents/...` and manifest) -> rejected `not_found` |
 | `memory.save` | `{ file, content, baseSha256, requestId? }` | Conflict -> `rejected` `"conflict"`; repeated `requestId` -> `duplicate` |
-| `settings.update` | `{ baseVersion, ...fields }` | Fields: `agentName,tone,avatar,voice,language,theme,username,photo` |
+| `settings.update` | `{ baseVersion, ...fields }` | Fields: `agentName,tone,avatar,voice,language,theme,username,photo`. Validation -> `invalid:<field>` / `invalid:baseVersion`; locked field -> `policy_locked`; stale version -> `version_conflict` plus authoritative `settings.updated`; accepted updates broadcast `settings.updated` |
 | `analyser.cancel` | `{ runId }` | Aborts a queued/running analyser run |
-| `task.request` | `{ clientMsgId?, text, mode?, title?, conversationId?, tool?, attachments?, skillIds? }` | Ensures conversation, persists user turn, creates a task, replies `task.accepted` |
+| `task.request` | `{ clientMsgId?, text, mode?, title?, conversationId?, tool?, attachments?, skillIds? }` | Ensures conversation, persists user turn, links attachments, resolves selected modes, creates a task, replies `task.accepted` |
 | `task.cancel` | `{ taskId }` | Cancels an active task |
 | `approval.decision` | `{ approvalId?, requestId?, decision }` | `decision`: `approve_once`, `approve_for_task`, `deny` |
 | `tool.result` | `{ callId, taskId?, status: "ok"\|"error", result?, error? }` | Reply to `tool.invoke` |
 
-Not implemented yet (server returns `ack rejected "unsupported_type"` and an
-`error` frame):
+Unsupported optional frames return only `ack rejected "not_implemented"` (no
+separate `error` frame):
 
-- `voice.session.start`, `voice.audio`, `voice.session.end`
+- `voice.session.start`, `voice.audio`, `voice.session.end`, and any unknown
+  `voice.*`
+- Unknown `analyser.*` frames (known analyser frames keep their handlers)
+
+Other unknown frame types return `ack rejected "unsupported_type"` plus an
+`error` frame with code `unsupported_type`.
 
 ### 5.6 Server -> client frames (implemented)
 
@@ -695,7 +767,7 @@ Not implemented yet (server returns `ack rejected "unsupported_type"` and an
 | `error` | `{ code, message, retryable }` |
 | `settings.updated` | `{ ...settings, version }` |
 | `routine.state` | `{ routines: [{ id, name, intervalMs, nextRunAt, paused }], missed: [{ routineId, runId, name, scheduledFor }] }` |
-| `mode.state` | `{ modes: [{ id, name, description, triggers[] }] }` |
+| `mode.state` | `{ modes: [{ id, name, description, triggers[], instructions, enabled }] }` |
 | `users.state` | `{ requestId?, users: [{ userId, displayName, email }] }` |
 | `memory.state` | `{ file, content, sha256, version }` |
 | `conversation.state` | `{ requestId?, conversations: [{ conversationId, title, createdAt, updatedAt, messageCount, lastMessagePreview }] }` |
@@ -710,7 +782,7 @@ Not implemented yet (server returns `ack rejected "unsupported_type"` and an
 | `group.routine.state` | `{ groupId, routines: [{ id, name, intervalMs, prompt, nextRunAt, paused }], missed: [], requestId? }` |
 | `agent.message.delta` | `{ conversationId, messageId, text, ts }` |
 | `agent.message.done` | `{ conversationId, messageId, ts }` |
-| `agent.thinking.delta` | `{ conversationId, messageId, text, ts }` (only while `OLLAMA_THINK=true`) |
+| `agent.thinking.delta` | `{ conversationId, messageId, text, ts }` (only while `OLLAMA_THINK=true`; transient, never persisted/replayed or written to message text) |
 | `task.accepted` | `{ taskId, status }` |
 | `task.status` | `{ taskId, status, title, detail? }` |
 | `agent.plan.update` | `{ taskId, conversationId, steps: [{ index, text, status: "pending"\|"active"\|"done"\|"failed"\|"skipped" }] }` |
@@ -740,32 +812,52 @@ members. Group routines are stored but not yet executed by the scheduler.
 Reasoning: `agent.message.delta` only ever contains user-visible answer text.
 When `OLLAMA_THINK=true`, Ollama `message.thinking` is routed to
 `agent.thinking.delta` and stops as soon as the first answer `delta` arrives.
-Reasoning is never persisted as message text.
+Reasoning blocks (`...`) are parsed from content streams even across chunk
+boundaries and never leak into visible deltas. Assistant message text is
+persisted at completion (the full visible answer plus any attachment notice
+prefix); reasoning is never persisted as message text and
+`agent.thinking.delta` is never stored in `gateway_events`. Tag-based reasoning
+is only emitted as thinking when `OLLAMA_THINK=true`; otherwise tags are
+stripped from visible content.
 
 ### 5.7 Ask flow
 
-1. Client sends `user.message` with `mode: "ask"`.
-2. Server acks `accepted` and streams `agent.message.delta` frames (each with the
+1. Client sends `user.message` with `mode: "ask"` (the default when `mode` is
+   omitted).
+2. Any linked attachments are read and converted into prompt context. Image
+   and audio files, unreadable files, empties, and truncations produce notices.
+   Notices are sent first and persisted as a prefix of the assistant message;
+   extracted text is added to the model prompt and is not persisted in the
+   visible user message.
+3. Server acks `accepted` and streams `agent.message.delta` frames (each with the
    message `ts`); reasoning, if enabled, precedes them as `agent.thinking.delta`.
-3. Server sends `agent.message.done` with the same `ts`.
-4. Cancelling: client sends `user.cancel`; server aborts the stream.
+4. Server sends `agent.message.done` with the same `ts`, and stores the visible
+   assistant text.
+5. Cancelling: client sends `user.cancel`; server aborts the stream.
 
 ### 5.8 Act flow, approvals, tools
 
 1. Client sends `user.message` with `mode: "act"` (or `task.request`).
 2. Server creates a task and emits `task.status` (`planning`).
-3. If the message has no tool intent, the server streams a normal chat reply,
-   then marks the task `completed`.
-4. If a tool is requested:
+3. The server resolves enabled modes from `skillIds`, increments mode usage,
+   computes attachment prompt context, and sends the model the available tool
+   definitions. Explicit tool syntax (`@tool:name {...}`, "read file X", or
+   the `tool` field) still works and skips suggestion.
+4. If natural-language selection calls a tool, the server runs it under policy.
+   If no tool is selected, the task completes with the model's short
+   explanation (or a fixed "no match" explanation) as `task.status.detail`, and
+   that text is stored as the assistant message; the server never fabricates a
+   "0 tool calls" completion. `ACT_TOOL_CALLING=false` disables suggestion.
+5. If a tool is requested:
    - The server evaluates the effective policy.
    - Denied tool -> `task.status` `failed`, detail `policy_denied:<reason>`.
    - Approval required -> `task.status` `awaiting_approval` and
      `approval.request`.
-5. Client sends `approval.decision` (or `POST /v1/agent/approvals/:id`).
+6. Client sends `approval.decision` (or `POST /v1/agent/approvals/:id`).
    - `deny` -> `task.status` `failed`, detail `approval_deny`.
    - Timeout (default 60s) -> `failed`, detail `approval_timeout`.
    - `approve_once` / `approve_for_task` -> execution proceeds.
-6. Desktop tools:
+7. Desktop tools:
    - Server emits `tool.invoke`.
    - Desktop executes and sends `tool.result` with the same `callId`.
    - If no desktop is online/awake, server emits `task.waiting_for_pc` and sets
@@ -773,8 +865,9 @@ Reasoning is never persisted as message text.
      or the desktop reconnects.
    - Tool timeout (default 120s) -> `task.status` `failed`, detail
      `tool_timeout`.
-7. Server emits `tool.call` `started` and `finished`, then `usage.update`,
-   then `task.status` `completed` or `failed`.
+8. Server emits `tool.call` `started` and `finished`, then `usage.update`,
+   then `task.status` `completed` or `failed`, persisting assistant text when
+   the task completes.
 
 Tool registry (current):
 
@@ -809,9 +902,10 @@ Completed N tool call(s).
 No tools were requested.
 ```
 
-`task.request` with no detectable tool completes with
-`Completed 0 tool call(s).`; `user.message` with `mode: "act"` and no tool
-intent falls back to the streaming chat path.
+No-tool tasks complete with the short explanation returned by the model (or a
+fixed explanation when the model returns none). `task.request` no longer
+completes with `Completed 0 tool call(s).`; `user.message` with `mode: "act"`
+uses the same automatic tool suggestion and explanation fallback.
 
 ---
 
@@ -954,7 +1048,11 @@ Only variable names and defaults are listed here; never commit real secrets.
 | `CHAT_REQUIRE_AUTH` | `false` | Require Bearer on `/api/chat` |
 | `OLLAMA_API_URL` | `http://localhost:11434/api/chat` | LLM endpoint |
 | `OLLAMA_MODEL` | `qwen3:8b` | LLM model |
-| `OLLAMA_THINK` | `false` | Stream Ollama reasoning via `agent.thinking.delta` |
+| `OLLAMA_NUM_CTX` | `4096` | Context size hint (also sets default attachment prompt budget when unset) |
+| `OLLAMA_THINK` | `false` | Request/stream Ollama reasoning via transient `agent.thinking.delta` |
+| `ATTACHMENT_MAX_BYTES` | `52428800` | Max decoded attachment upload size |
+| `ATTACHMENT_PROMPT_MAX_CHARS` | derived from `OLLAMA_NUM_CTX` (`max(2000, numCtx*2)`) | Max extracted attachment characters in one prompt |
+| `ACT_TOOL_CALLING` | `true` (enabled unless `"false"`) | Natural-language Act tool selection |
 | `MEMORY_MAX_FILE_BYTES` | `1048576` | Memory file quota |
 | `MEMORY_MAX_TOTAL_BYTES` | `10485760` | Memory total quota |
 | `MEMORY_MAX_FILE_CHARS` | `500000` | Per-file character cap (documents) |
@@ -995,3 +1093,4 @@ Changelog:
 |---|---|
 | 2026-12-10 | Initial contract: auth, admin read/write, agent tasks, WS tasks/approvals/tools, usage, audit |
 | 2026-12-13 | Document analyser: tenant-scoped memory documents with quotas/idempotency, structured runs (`/v1/analyser/runs`), `analyser.cancel` + `analyser.run.*` frames, `.xlsx` export |
+| 2026-12-24 | Settings defaults/validation/policy locks (`invalid:<field>`, `policy_locked`, `version_conflict` + state push); mode `instructions`/`enabled` with system prompt injection; attachment extraction/notices/truncation and upload validation order; natural-language Act tool suggestion with explanation fallback; missing memory docs `not_found`; unknown conversations accepted empty as `"New chat"`; paginated `session.resume`; transient non-persisted thinking and reasoning-tag parsing; unsupported `voice.*`/unknown `analyser.*` -> `not_implemented` without `error` frame |

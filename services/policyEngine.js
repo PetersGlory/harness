@@ -54,4 +54,41 @@ function evaluate(policy, tool) {
   };
 }
 
-module.exports = { DEFAULT_POLICY, normalize, evaluate };
+function lockedSettings(document) {
+  const locked = new Set();
+  if (!document || typeof document !== "object") return locked;
+  const candidates = [
+    document.settingsLockedFields,
+    document.lockedSettings,
+    document.lockedFields,
+    document.lockedSettingsFields,
+    document.settingsLocked,
+    document.settings?.lockedFields,
+    document.settings?.lockedSettings,
+    document.settings?.locked,
+    document.settings?.locks,
+    document.locks?.settings,
+  ];
+  for (const candidate of candidates) {
+    if (Array.isArray(candidate)) {
+      for (const field of candidate) {
+        if (typeof field === "string" && field) locked.add(field);
+      }
+    } else if (candidate && typeof candidate === "object") {
+      for (const [field, value] of Object.entries(candidate)) {
+        if (field === "fields" || field === "lockedFields") {
+          if (Array.isArray(value)) {
+            for (const name of value) {
+              if (typeof name === "string" && name) locked.add(name);
+            }
+          }
+          continue;
+        }
+        if (value) locked.add(field);
+      }
+    }
+  }
+  return locked;
+}
+
+module.exports = { DEFAULT_POLICY, normalize, evaluate, lockedSettings };

@@ -26,6 +26,19 @@ async function linkToMessage(userId, ref, messageId) {
   return rows[0].id;
 }
 
+async function listByMessageIds(messageIds, userId = null) {
+  if (!Array.isArray(messageIds) || !messageIds.length) return [];
+  const params = [...messageIds];
+  let sql =
+    "SELECT id, user_id, message_id, ref, name, mime, size, data FROM attachments WHERE message_id IN (?)";
+  if (userId) {
+    sql += " AND user_id = ?";
+    params.push(userId);
+  }
+  sql += " ORDER BY created_at ASC, id ASC";
+  return query(sql, params);
+}
+
 async function linkMany(userId, attachments, messageId) {
   if (!Array.isArray(attachments) || !attachments.length) return 0;
   let linked = 0;
@@ -38,4 +51,4 @@ async function linkMany(userId, attachments, messageId) {
   return linked;
 }
 
-module.exports = { findByRef, stage, linkToMessage, linkMany };
+module.exports = { findByRef, stage, linkToMessage, linkMany, listByMessageIds };
