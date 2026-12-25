@@ -19,6 +19,7 @@ const taskRunner = require("../services/taskRunner");
 const analyserRunner = require("../services/analyserRunner");
 const policyEngine = require("../services/policyEngine");
 const attachmentText = require("../services/attachmentText");
+const dshEngine = require("../services/dshEngine");
 const { streamChatParts, completeChat } = require("./ollama");
 const { MAX_ATTACHMENT_BYTES } = require("../utils/limits");
 
@@ -256,19 +257,66 @@ async function attachmentContextForMessage(messageId, userId, tenantId) {
   return attachmentText.buildAttachmentPrompt(rows);
 }
 
-async function runChat(ctx, { conversationId, messageId, text, ts, system, attachmentContext }) {
+function dshHistoryFromRows(rows, excludedIds) {
+  const history = [];
+  for (const row of rows || []) {
+    if (!row || excludedIds.has(row.id)) continue;
+    if (row.role !== "user" && row.role !== "assistant") continue;
+    if (typeof row.text !== "string" || !row.text.trim()) continue;
+    history.push({ role: row.role, text: row.text });
+  }
+  return history;
+}
+
+async function resolveDshThinking(tenantId, userId) {
+  try {
+    const policy = await policyModel.effective(tenantId, userId);
+    return policy?.document?.thinking === true;
+  } catch (err) {
+    console.error("dsh thinking policy lookup failed", err.message);
+    return false;
+  }
+}
+
+async function loadDshHistory(label, loader) {
+  try {
+    return await loader();
+  } catch (err) {
+    console.error(`dsh ${label} history load failed`, err.message);
+    return [];
+  }
+}
+
+function publicStreamError(err) {
+  if (dshEngine.isDshError(err)) {
+    return {
+      code: typeof err.code === "string" && err.code.startsWith("dsh_") ? err.code : "dsh_runtime_failed",
+      message:
+        err.name === "DshError" && typeof err.message === "string" && err.message
+          ? err.message
+          : "DeepSeek Harness runtime failed",
+      retryable: Boolean(err.retryable),
+    };
+  }
+  return { code: "ai_failed", message: "AI service failed", retryable: true };
+}
+
+async function runChat(ctx, { conversationId, messageId, userMessageId, text, ts, system, attachmentContext }) {
   const controller = new AbortController();
   ctx.streams.set(messageId, controller);
   const messageTs = Number(ts) || Date.now();
   let full = "";
   let answerStarted = false;
+  const useDsh = dshEngine.isEnabled();
   const noticePrefix = attachmentContext?.noticePrefix || "";
   const promptText = attachmentContext?.promptSection
     ? `${text}\n\n${attachmentContext.promptSection}`
     : text;
 
   try {
-    if (noticePrefix) {
+    let history = [];
+    let think = false;
+    if (!useDsh && noticePrefix) {
       full += noticePrefix;
       await sendFrame(ctx, "agent.message.delta", {
         conversationId,
@@ -277,17 +325,50 @@ async function runChat(ctx, { conversationId, messageId, text, ts, system, attac
         ts: messageTs,
       });
     }
+    let parts;
+    if (useDsh) {
+      history = await loadDshHistory("conversation", async () =>
+        dshHistoryFromRows(
+          await chatModel.listRecentMessages(conversationId, ctx.userId, 500),
+          new Set([userMessageId, messageId])
+        )
+      );
+      think = await resolveDshThinking(ctx.tenantId, ctx.userId);
+      parts = dshEngine.getDefaultEngine().streamChatParts({
+        tenantId: ctx.tenantId,
+        userId: ctx.userId,
+        message: text,
+        system,
+        history,
+        attachmentContext,
+        think,
+        signal: controller.signal,
+      });
+    } else {
+      parts = streamChatParts({
+        message: promptText,
+        system,
+        signal: controller.signal,
+        think: OLLAMA_THINK,
+      });
+    }
 
-    for await (const part of streamChatParts({
-      message: promptText,
-      system,
-      signal: controller.signal,
-      think: OLLAMA_THINK,
-    })) {
+    for await (const part of parts) {
       if (part.type === "tool_call") continue;
       if (part.type === "thinking") {
-        if (answerStarted) continue;
+        if (answerStarted || !part.text) continue;
         await sendFrame(ctx, "agent.thinking.delta", {
+          conversationId,
+          messageId,
+          text: part.text,
+          ts: messageTs,
+        });
+        continue;
+      }
+      if (part.type === "notice") {
+        if (!part.text) continue;
+        full += part.text;
+        await sendFrame(ctx, "agent.message.delta", {
           conversationId,
           messageId,
           text: part.text,
@@ -322,7 +403,8 @@ async function runChat(ctx, { conversationId, messageId, text, ts, system, attac
       });
     } else {
       console.error("chat stream failed", err.message);
-      await sendError(ctx, "ai_failed", "AI service failed", true);
+      const failure = publicStreamError(err);
+      await sendError(ctx, failure.code, failure.message, failure.retryable);
       await sendFrame(ctx, "agent.message.done", {
         conversationId,
         messageId,
@@ -441,6 +523,7 @@ async function handleUserMessage(ctx, envelope) {
   runChat(ctx, {
     conversationId: conversation.id,
     messageId: assistant.id,
+    userMessageId,
     text,
     ts: assistant.createdAt,
     system,
@@ -1100,16 +1183,19 @@ async function handleGroupSetAdmin(ctx, envelope) {
   await broadcastGroupList(ctx.tenantId, groupId);
 }
 
-async function runGroupChat(ctx, group, messageId, text, { system, attachmentContext } = {}) {
+async function runGroupChat(ctx, group, messageId, text, { system, attachmentContext, userMessageId } = {}) {
   const controller = new AbortController();
   ctx.streams.set(messageId, controller);
   let full = "";
+  const useDsh = dshEngine.isEnabled();
   const noticePrefix = attachmentContext?.noticePrefix || "";
   const promptText = attachmentContext?.promptSection
     ? `${text}\n\n${attachmentContext.promptSection}`
     : text;
   try {
-    if (noticePrefix) {
+    let history = [];
+    let think = false;
+    if (!useDsh && noticePrefix) {
       full += noticePrefix;
       await broadcastGroupEvent(group, "group.message.delta", {
         groupId: group.id,
@@ -1117,13 +1203,45 @@ async function runGroupChat(ctx, group, messageId, text, { system, attachmentCon
         text: noticePrefix,
       });
     }
-    for await (const part of streamChatParts({
-      message: promptText,
-      system,
-      signal: controller.signal,
-      think: OLLAMA_THINK,
-    })) {
+    let parts;
+    if (useDsh) {
+      history = await loadDshHistory("group", async () =>
+        dshHistoryFromRows(
+          await groupModel.listRecentMessages(group.tenant_id, group.id, 500),
+          new Set([userMessageId, messageId])
+        )
+      );
+      think = await resolveDshThinking(group.tenant_id, ctx.userId);
+      parts = dshEngine.getDefaultEngine().streamChatParts({
+        tenantId: group.tenant_id,
+        userId: ctx.userId,
+        message: text,
+        system,
+        history,
+        attachmentContext,
+        think,
+        signal: controller.signal,
+      });
+    } else {
+      parts = streamChatParts({
+        message: promptText,
+        system,
+        signal: controller.signal,
+        think: OLLAMA_THINK,
+      });
+    }
+    for await (const part of parts) {
       if (part.type === "thinking" || part.type === "tool_call") continue;
+      if (part.type === "notice") {
+        if (!part.text) continue;
+        full += part.text;
+        await broadcastGroupEvent(group, "group.message.delta", {
+          groupId: group.id,
+          messageId,
+          text: part.text,
+        });
+        continue;
+      }
       full += part.text;
       await broadcastGroupEvent(group, "group.message.delta", {
         groupId: group.id,
@@ -1147,11 +1265,8 @@ async function runGroupChat(ctx, group, messageId, text, { system, attachmentCon
       });
     } else {
       console.error("group chat stream failed", err.message);
-      await broadcastGroupEvent(group, "error", {
-        code: "ai_failed",
-        message: "AI service failed",
-        retryable: true,
-      });
+      const failure = publicStreamError(err);
+      await broadcastGroupEvent(group, "error", failure);
       await broadcastGroupEvent(group, "group.message.done", {
         groupId: group.id,
         messageId,
@@ -1275,9 +1390,11 @@ async function handleGroupMessage(ctx, envelope) {
   } catch (err) {
     console.error("group attachment extraction failed", err.message);
   }
-  runGroupChat(ctx, group, assistantId, text, { system, attachmentContext }).catch((err) =>
-    console.error("group chat failed", err.message)
-  );
+  runGroupChat(ctx, group, assistantId, text, {
+    system,
+    attachmentContext,
+    userMessageId: msgId,
+  }).catch((err) => console.error("group chat failed", err.message));
 }
 
 async function groupRoutinePayload(groupId) {

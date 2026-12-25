@@ -13,6 +13,8 @@
   "license": "ISC",
   "description": "",
   "dependencies": {
+    "@deepseek-ai/dsh": "0.3.0-rc.5",
+    "@deepseek-ai/dsh-sdk-client": "0.3.0-rc.5",
     "bcryptjs": "^2.4.3",
     "cors": "^2.8.6",
     "dotenv": "^18.0.10",

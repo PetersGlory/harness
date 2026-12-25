@@ -321,9 +321,18 @@ Sensitive routes are marked **step-up** and may return `403 step_up_required`.
 | Method | Path | Response |
 |---|---|---|
 | GET | `/tenants` | array of `{ id, name, status, createdAt }` |
-| GET | `/tenants/:tenantId/integration/dsh` | `{ tenantId, provider: "dsh", configured: false, status }` |
+| GET | `/tenants/:tenantId/integration/dsh` | `{ tenantId, provider: "dsh", enabled, configured, status, node, dsh, model, contextWindow, maxTokens, processCount, maxProcesses, queued, maxQueue, lastError }` |
 
 `GET /tenants` returns all tenants for owners, otherwise only the caller's tenant.
+
+`integration/dsh` reports live engine state. Unknown tenants return
+`{ tenantId, provider: "dsh", configured: false, status: "tenant_not_found" }`.
+Otherwise `status` is `disabled` (`DSH_ENABLED=false`), `invalid_config`,
+`node_unsupported` (Node.js must be `24.22.3+` or `26.13.1+`), `error` (last
+tenant runtime error is in `lastError`), or `ready`. `configured` is true only
+when enabled, valid, and the runtime Node version is supported. `dsh` is the
+installed SDK version or `null`, counts are scoped to the tenant, and
+`lastError` is `{ code, message, retryable, at } | null`.
 
 ### 4.2 Users
 
@@ -814,9 +823,9 @@ Other unknown frame types return `ack rejected "unsupported_type"` plus an
 | `group.turn` | `{ groupId, message: { id, role, text, senderId, senderName, ts, clientMsgId?, attachments: [{ ref, kind, name, url }] } }` |
 | `group.message.delta` | `{ groupId, messageId, text }` |
 | `group.message.done` | `{ groupId, messageId, text }` |
-| `agent.message.delta` | `{ conversationId, messageId, text, ts }` |
+| `agent.message.delta` | `{ conversationId, messageId, text, ts }` (answer text and persisted notices) |
 | `agent.message.done` | `{ conversationId, messageId, ts }` |
-| `agent.thinking.delta` | `{ conversationId, messageId, text, ts }` (only while `OLLAMA_THINK=true`; transient, never persisted/replayed or written to message text) |
+| `agent.thinking.delta` | `{ conversationId, messageId, text, ts }` (Ollama when `OLLAMA_THINK=true`, or DSH when effective policy `document.thinking === true`; transient, never persisted/replayed or written to message text) |
 | `task.accepted` | `{ taskId, status }` |
 | `task.status` | `{ taskId, status, title, detail? }` |
 | `agent.plan.update` | `{ taskId, conversationId, steps: [{ index, text, status: "pending"\|"active"\|"done"\|"failed"\|"skipped" }] }` |
@@ -844,31 +853,54 @@ Group routine frames (`group.routine.list`, `group.routine.upsert`,
 `group.routine.delete`) are not implemented and only ack rejected
 `not_implemented`; no `group.routine.state` frame is emitted.
 
-Reasoning: `agent.message.delta` only ever contains user-visible answer text.
-When `OLLAMA_THINK=true`, Ollama `message.thinking` is routed to
-`agent.thinking.delta` and stops as soon as the first answer `delta` arrives.
-Reasoning blocks (`...`) are parsed from content streams even across chunk
-boundaries and never leak into visible deltas. Assistant message text is
-persisted at completion (the full visible answer plus any attachment notice
-prefix); reasoning is never persisted as message text and
+Reasoning: `agent.message.delta` only ever contains user-visible answer text and
+persisted notices. When `OLLAMA_THINK=true`, direct Ollama `message.thinking` is
+routed to `agent.thinking.delta` and stops as soon as the first answer `delta`
+arrives. Reasoning blocks (`...`) are parsed from content streams even across
+chunk boundaries and never leak into visible deltas. Direct Ollama assistant
+message text is persisted at completion (the full visible answer plus any
+attachment notice prefix); reasoning is never persisted as message text and
 `agent.thinking.delta` is never stored in `gateway_events`. Tag-based reasoning
 is only emitted as thinking when `OLLAMA_THINK=true`; otherwise tags are
 stripped from visible content.
+
+When `DSH_ENABLED=true`, DeepSeek Harness uses the effective policy for the
+tenant/user instead of `OLLAMA_THINK`. `document.thinking === true` selects DSH
+reasoning effort `medium`; false, missing policy, or policy lookup failure
+selects `off` (fail closed). DSH reasoning blocks from the final
+`assistant/message` are emitted once as transient `agent.thinking.delta` before
+the answer content, are never written to the persisted message, and are never
+placed in `gateway_events`. Group chat discards DSH reasoning and emits no
+thinking frame.
 
 ### 5.7 Ask flow
 
 1. Client sends `user.message` with `mode: "ask"` (the default when `mode` is
    omitted).
-2. Any linked attachments are read and converted into prompt context. Image
+2. When `DSH_ENABLED=true`, one-to-one Ask streams from the DeepSeek Harness
+   engine; otherwise it streams from direct Ollama. DSH loads up to 500 prior
+   user/assistant messages from the conversation, excluding the current user
+   message and assistant placeholder, and enforces its context budget before
+   running. Direct Ollama is unchanged.
+3. Any linked attachments are read and converted into prompt context. Image
    and audio files, unreadable files, empties, and truncations produce notices.
-   Notices are sent first and persisted as a prefix of the assistant message;
-   extracted text is added to the model prompt and is not persisted in the
-   visible user message.
-3. Server acks `accepted` and streams `agent.message.delta` frames (each with the
+   Notices are sent first as `agent.message.delta` and persisted as a prefix of
+   the assistant message; extracted text is added to the model prompt and is
+   not persisted in the visible user message. DSH also emits its own
+   history/attachment truncation notices through this same transient notice
+   part and visible-message prefix.
+4. Server acks `accepted` and streams `agent.message.delta` frames (each with the
    message `ts`); reasoning, if enabled, precedes them as `agent.thinking.delta`.
-4. Server sends `agent.message.done` with the same `ts`, and stores the visible
-   assistant text.
-5. Cancelling: client sends `user.cancel`; server aborts the stream.
+   DSH returns the complete turn from its runtime and emits the answer content
+   once, not token-by-token.
+5. Server sends `agent.message.done` with the same `ts`, and stores the visible
+   assistant text (including notice prefixes, excluding reasoning).
+6. Cancelling: client sends `user.cancel`; server aborts the stream and closes
+   the DSH runtime on timeout/abort. DSH failures emit a sanitized `error` frame
+   and `agent.message.done`, never a silent fallback to direct Ollama.
+7. `group.message` uses the same DSH selection and history/attachment/thinking
+   rules, streaming through `group.message.delta`/`group.message.done` and
+   broadcasting sanitized `error` payloads on failure.
 
 ### 5.8 Act flow, approvals, tools
 
@@ -942,6 +974,46 @@ fixed explanation when the model returns none). `task.request` no longer
 completes with `Completed 0 tool call(s).`; `user.message` with `mode: "act"`
 uses the same automatic tool suggestion and explanation fallback.
 
+### 5.9 DeepSeek Harness Stage 1 (`DSH_ENABLED`)
+
+Stage 1 routes only one-to-one Ask and group chat through the DeepSeek Harness
+SDK and its Ollama OpenAI-compatible provider. Act/task flows, routine runs,
+the document analyser, and `/api/chat` stay on direct Ollama. With
+`DSH_ENABLED=false`, direct behavior is unchanged. DSH failures are always
+surfaced as sanitized `error` payloads and never silently fall back to direct
+Ollama.
+
+- Node.js `24.22.3+` or `26.13.1+` is required. Unsupported Node reports
+  `node_unsupported` in admin status and DSH turns fail with
+  `dsh_node_unsupported`.
+- Each runtime key is `tenantId:userId:think|plain`; reasoning effort is fixed
+  per runtime. Runtime homes/workspaces are isolated under `DSH_HOME_ROOT`. The
+  child receives an allowlisted environment plus `DSH_OLLAMA_API_KEY=ollama-local`,
+  `OLLAMA_OPENAI_URL`, `DSH_MODEL`, `OLLAMA_NUM_CTX`, and
+  `DSH_SYSTEM_PROMPT`; it never inherits other server secrets or
+  `NODE_OPTIONS`.
+- At most `DSH_MAX_PROCESSES` runtimes may exist per tenant. Additional requests
+  queue tenant-wide (up to `DSH_MAX_QUEUE`); overflow fails fast with
+  `dsh_busy`. Queued requests abort cleanly. Idle runtimes close after
+  `DSH_IDLE_MS`. Turns time out after `DSH_TURN_TIMEOUT_MS` or on client abort.
+  Timeout, abort, startup failure, or lost runtimes are discarded; a lost
+  runtime is eagerly replaced without replaying the failed turn.
+- Conversation/group history is loaded oldest-first and limited to recent
+  messages (up to 500). The current user row and assistant placeholder are
+  excluded. `buildPrompt` enforces the context budget
+  `(OLLAMA_NUM_CTX - 4096 - DSH_MAX_TOKENS - 256) * 3` characters (minimum
+  1024), keeps the newest history, and shares remaining space between history
+  and attachment text. Truncated/omitted system, message, history, or
+  attachment content produces persisted notices.
+- Effective policy controls reasoning (`document.thinking === true` selects
+  `medium`; otherwise `off`). DSH returns a complete turn, so the answer is
+  emitted as one content `agent.message.delta`/`group.message.delta` (after
+  notices and optional thinking) rather than token-by-token streaming.
+- `DSH_ENABLED=true` requests include the current user message, resolved mode
+  instructions, recent stored history, and extracted attachment context in one
+  composed DSH prompt. Visible notices and final answer text are persisted with
+  the assistant message; reasoning and DSH runtime internals are not.
+
 ---
 
 ## 6. enums and error dictionary
@@ -967,6 +1039,18 @@ Common REST errors:
 | 500 | `{ "error": "Internal error" }` | Server error |
 
 WebSocket close code: `4401` (unauthorized; refresh and reconnect).
+
+DeepSeek Harness `error` codes (when `DSH_ENABLED=true`; group failures are
+broadcast as `error` before `group.message.done`):
+
+| Code | Retryable | Meaning |
+|---|---|---|
+| `dsh_invalid_config` | no | Invalid DSH/Ollama configuration or engine called while disabled |
+| `dsh_node_unsupported` | no | Node.js is not `24.22.3+` or `26.13.1+` |
+| `dsh_start_failed` | yes | DSH runtime failed to initialize |
+| `dsh_timeout` | yes | DSH turn exceeded `DSH_TURN_TIMEOUT_MS` |
+| `dsh_busy` | yes | Tenant runtime and queue are full (`DSH_MAX_PROCESSES`/`DSH_MAX_QUEUE`) |
+| `dsh_runtime_failed` | varies | DSH runtime/request failed; retryable reflects transport vs terminal failure |
 
 ---
 
@@ -1007,7 +1091,12 @@ Not implemented yet:
   session revocation after the token was issued.
 - Attachment blob cleanup/retention after conversation deletion (metadata is
   removed; staged blobs for unlinked uploads are kept).
-- Structured logging/request IDs and graceful shutdown.
+- DeepSeek Harness Stage 2: no Act/tool execution, routine/analyser/`/api/chat`
+  routing, or token streaming yet. Stage 1 covers one-to-one Ask and group chat
+  only, requires Node.js `24.22.3+` or `26.13.1+`, and returns one complete
+  result per turn.
+- Structured logging/request IDs (HTTP server shutdown and DSH runtime
+  shutdown on server close/`SIGINT`/`SIGTERM` are implemented).
 - Chat `/api/chat` timeout and streaming.
 - Email delivery; in development the reset token is logged to the server
   console.
@@ -1083,8 +1172,19 @@ Only variable names and defaults are listed here; never commit real secrets.
 | `CHAT_REQUIRE_AUTH` | `false` | Require Bearer on `/api/chat` |
 | `OLLAMA_API_URL` | `http://localhost:11434/api/chat` | LLM endpoint |
 | `OLLAMA_MODEL` | `qwen3:8b` | LLM model |
-| `OLLAMA_NUM_CTX` | `4096` | Context size hint (also sets default attachment prompt budget when unset) |
-| `OLLAMA_THINK` | `false` | Request/stream Ollama reasoning via transient `agent.thinking.delta` |
+| `OLLAMA_NUM_CTX` | `4096` (direct Ollama); `8192` minimum when DSH is enabled (`.env` uses `8192`) | Context size hint (direct Ollama and attachment prompt budget); DSH requires an integer `>=8192` |
+| `OLLAMA_THINK` | `false` | Request/stream direct Ollama reasoning via transient `agent.thinking.delta` (DSH uses effective policy instead) |
+| `DSH_ENABLED` | `false` | Route Stage 1 one-to-one Ask and group chat through DeepSeek Harness |
+| `OLLAMA_OPENAI_URL` | `http://127.0.0.1:11434/v1` | Ollama OpenAI-compatible base URL for DSH (http/https, no credentials) |
+| `DSH_MODEL` | `OLLAMA_MODEL`, else `qwen3:8b` | DSH model name |
+| `DSH_MAX_TOKENS` | `min(512, max(128, floor(OLLAMA_NUM_CTX/8)))` | DSH max output tokens; must be below `OLLAMA_NUM_CTX` |
+| `DSH_IDLE_MS` | `600000` | Idle runtime close delay |
+| `DSH_MAX_PROCESSES` | `2` | Max DSH runtimes per tenant |
+| `DSH_TURN_TIMEOUT_MS` | `240000` | Max DSH turn duration before timeout/discard |
+| `DSH_MAX_QUEUE` | `8` | Max queued DSH turns per tenant |
+| `DSH_INITIALIZE_TIMEOUT_MS` | `60000` | DSH runtime initialize timeout |
+| `DSH_HOME_ROOT` | `~/.harness/dsh` | Parent directory for isolated DSH runtime homes/workspaces |
+| `DSH_SYSTEM_PROMPT` | built-in helpful-assistant prompt | DSH system prompt override |
 | `MAX_ATTACHMENT_BYTES` | `52428800` | Max decoded attachment upload size (`ATTACHMENT_MAX_BYTES` accepted as legacy alias) |
 | `WS_MAX_PAYLOAD` | `max(80 MiB, ceil(MAX_ATTACHMENT_BYTES*4/3) + 2 MiB)` | WebSocket frame size limit |
 | `EXPRESS_JSON_LIMIT` | `max(80mb, ceil((MAX_ATTACHMENT_BYTES*4/3 + 2 MiB)/1 MiB)mb)` | Express JSON body limit for base64 payloads |
@@ -1136,4 +1236,5 @@ Changelog:
 | 2026-12-10 | Initial contract: auth, admin read/write, agent tasks, WS tasks/approvals/tools, usage, audit |
 | 2026-12-13 | Document analyser: tenant-scoped memory documents with quotas/idempotency, structured runs (`/v1/analyser/runs`), `analyser.cancel` + `analyser.run.*` frames, `.xlsx` export |
 | 2026-12-24 | Settings defaults/validation/policy locks (`invalid:<field>`, `policy_locked`, `version_conflict` + state push); mode `instructions`/`enabled` with system prompt injection; attachment extraction/notices/truncation and upload validation order; natural-language Act tool suggestion with explanation fallback; missing memory docs `not_found`; unknown conversations accepted empty as `"New chat"`; paginated `session.resume`; transient non-persisted thinking and reasoning-tag parsing; unsupported `voice.*`/unknown `analyser.*` -> `not_implemented` without `error` frame |
+| 2026-12-25 | DeepSeek Harness Stage 1 (`DSH_ENABLED`, default false): one-to-one Ask and group chat routing through `@deepseek-ai/dsh-sdk-client`/Ollama OpenAI endpoint with recent history, prompt budgeting and notices, policy-gated reasoning, per-tenant runtime pool/queue/idle/timeout crash replacement, sanitized `dsh_*` errors without fallback, live admin `integration/dsh` status, and HTTP/`SIGINT`/`SIGTERM` runtime shutdown |
 | 2026-12-24 | Persistence fixes: tenant-scoped memory/settings/group/attachment persistence and idempotency (migration 012 adds attachment link ordering); strict memory paths (`invalid_path`), manifest validation (`invalid:manifest`) with verbatim preservation, missing reads all `not_found`, quota errors `quota_exceeded`; attachment MIME/extension validation and sanitized names, `too_large`/`size_mismatch`/`attachment_in_use`/`attachment_not_found`, atomic group message linking with `{ ref, kind, name, url }` in `group.turn`/`group.transcript` (including `clientMsgId`), `GROUP_MAX_MEMBERS` with `group_full`, host/admin rules (`member_changes_host_only`), group routine frames reject `not_implemented` only, authenticated `GET /v1/attachments/:ref` download with Tauri CORS, staged cleanup TTL, dynamic WS/Express payload limits, settings photo save/clear/oversize/conflict broadcast semantics, and ack `internal_error` on handler exceptions |

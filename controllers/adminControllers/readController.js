@@ -9,6 +9,7 @@ const policyModel = require("../../models/policyModel");
 const usageReadModel = require("../../models/usageReadModel");
 const auditReadModel = require("../../models/auditReadModel");
 const auditChain = require("../../services/auditChain");
+const dshEngine = require("../../services/dshEngine");
 const usageModel = require("../../models/usageModel");
 const { sendCsv } = require("../../utils/csv");
 
@@ -140,11 +141,19 @@ const listTenants = route(async (req, res) => {
 
 const integrationDsh = route(async (req, res) => {
   const tenant = await tenantModel.get(req.params.tenantId);
+  if (!tenant) {
+    res.json({
+      tenantId: req.params.tenantId,
+      provider: "dsh",
+      configured: false,
+      status: "tenant_not_found",
+    });
+    return;
+  }
   res.json({
-    tenantId: req.params.tenantId,
+    tenantId: tenant.id,
     provider: "dsh",
-    configured: false,
-    status: tenant ? "not_configured" : "tenant_not_found",
+    ...dshEngine.getStatus(tenant.id),
   });
 });
 

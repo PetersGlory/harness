@@ -141,13 +141,7 @@ async function attachmentsByMessageIds(messageIds) {
   return map;
 }
 
-async function listMessages(conversationId, userId, limit = 500) {
-  const rows = await query(
-    "SELECT m.id, m.conversation_id, m.role, m.text, m.sender_id, m.client_msg_id, m.created_at " +
-      "FROM messages m JOIN conversations c ON c.id = m.conversation_id " +
-      "WHERE m.conversation_id = ? AND c.user_id = ? ORDER BY m.created_at ASC, m.id ASC LIMIT ?",
-    [conversationId, userId, Number(limit)]
-  );
+async function hydrateMessages(rows) {
   const attachments = await attachmentsByMessageIds(rows.map((row) => row.id));
   return rows.map((row) => {
     const message = {
@@ -163,6 +157,27 @@ async function listMessages(conversationId, userId, limit = 500) {
     if (files) message.attachments = files;
     return message;
   });
+}
+
+async function listMessages(conversationId, userId, limit = 500) {
+  const rows = await query(
+    "SELECT m.id, m.conversation_id, m.role, m.text, m.sender_id, m.client_msg_id, m.created_at " +
+      "FROM messages m JOIN conversations c ON c.id = m.conversation_id " +
+      "WHERE m.conversation_id = ? AND c.user_id = ? ORDER BY m.created_at ASC, m.id ASC LIMIT ?",
+    [conversationId, userId, Number(limit)]
+  );
+  return hydrateMessages(rows);
+}
+
+async function listRecentMessages(conversationId, userId, limit = 500) {
+  const rows = await query(
+    "SELECT m.id, m.conversation_id, m.role, m.text, m.sender_id, m.client_msg_id, m.created_at " +
+      "FROM messages m JOIN conversations c ON c.id = m.conversation_id " +
+      "WHERE m.conversation_id = ? AND c.user_id = ? ORDER BY m.created_at DESC, m.id DESC LIMIT ?",
+    [conversationId, userId, Number(limit)]
+  );
+  rows.reverse();
+  return hydrateMessages(rows);
 }
 
 async function appendEvent({ userId, envelopeId, type, payload, ts }) {
@@ -198,6 +213,7 @@ module.exports = {
   addMessage,
   updateMessageText,
   listMessages,
+  listRecentMessages,
   appendEvent,
   eventsAfter,
   touchDevice,

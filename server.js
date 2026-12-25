@@ -4,6 +4,7 @@ dotenv.config();
 const http = require("http");
 const express = require("express");
 const cors = require("cors");
+const path = require("path");
 
 const healthRoutes = require("./routes/healthRoutes");
 const authRoutes = require("./routes/authRoutes");
@@ -18,6 +19,7 @@ const { attachGateway } = require("./gateway/server");
 const { completeChat } = require("./gateway/ollama");
 const routineScheduler = require("./services/routineScheduler");
 const attachmentCleanup = require("./services/attachmentCleanup");
+const dshEngine = require("./services/dshEngine");
 const { verifyAccess } = require("./utils/jwt");
 const { EXPRESS_JSON_LIMIT } = require("./utils/limits");
 
@@ -40,6 +42,23 @@ function createApp() {
       },
     })
   );
+
+  const consoleDir = process.env.CONSOLE_DIR;
+  if (consoleDir) {
+    const index = path.join(consoleDir, "index.html");
+
+    app.use("/console", (req, res, next) => {
+      res.set({
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "Referrer-Policy": "no-referrer",
+      });
+      next();
+    });
+
+    app.use("/console", express.static(consoleDir, { index: "index.html", maxAge: "1h" }));
+    app.get(/^\/console(?:\/[^.]*)?$/, (req, res) => res.sendFile(index));
+  }
 
   app.post("/api/chat", async (req, res) => {
     try {
@@ -86,6 +105,7 @@ function start(port = process.env.PORT || 3000) {
   httpServer.on("close", () => {
     routineScheduler.stop();
     attachmentCleanup.stop();
+    dshEngine.shutdown().catch((err) => console.error("dsh shutdown failed", err.message));
   });
 
   return new Promise((resolve) => {
@@ -102,6 +122,37 @@ if (require.main === module) {
     .then(({ httpServer }) => {
       const addr = httpServer.address();
       console.log(`Server is running on port ${addr.port}`);
+      let shuttingDown = false;
+      const shutdown = () => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        let serverClosed = false;
+        let dshClosed = false;
+        const finish = () => {
+          if (serverClosed && dshClosed) process.exit(0);
+        };
+        const force = setTimeout(() => process.exit(1), 10000);
+        force.unref();
+        httpServer.close(() => {
+          serverClosed = true;
+          finish();
+        });
+        if (typeof httpServer.closeIdleConnections === "function") {
+          httpServer.closeIdleConnections();
+        }
+        dshEngine
+          .shutdown()
+          .catch((err) => console.error("dsh shutdown failed", err.message))
+          .finally(() => {
+            dshClosed = true;
+            if (typeof httpServer.closeAllConnections === "function") {
+              httpServer.closeAllConnections();
+            }
+            finish();
+          });
+      };
+      process.once("SIGINT", shutdown);
+      process.once("SIGTERM", shutdown);
     })
     .catch((err) => {
       console.error("failed to start server", err);

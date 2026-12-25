@@ -202,6 +202,14 @@ async function listMessages(tenantId, groupId, limit = 100) {
   );
 }
 
+async function listRecentMessages(tenantId, groupId, limit = 500) {
+  const rows = await query(
+    "SELECT gm.*, u.email AS sender_name FROM group_messages gm LEFT JOIN users u ON u.id = gm.sender_id AND u.tenant_id = gm.tenant_id WHERE gm.tenant_id = ? AND gm.group_id = ? ORDER BY gm.created_at DESC, gm.id DESC LIMIT ?",
+    [tenantId, groupId, Number(limit)]
+  );
+  return rows.reverse();
+}
+
 async function updateMessageText(tenantId, id, text) {
   await query("UPDATE group_messages SET text = ? WHERE id = ? AND tenant_id = ?", [
     text,
@@ -242,6 +250,7 @@ module.exports = {
   appendUserMessageWithAttachments,
   findMessageByClientId,
   listMessages,
+  listRecentMessages,
   updateMessageText,
   listAttachmentsForGroup,
 };
