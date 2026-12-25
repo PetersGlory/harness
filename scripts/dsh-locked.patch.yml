@@ -43,6 +43,9 @@
               supportsStore: false
               supportsDeveloperRole: false
               maxTokensField: max_tokens
+            retryPolicy:
+              mode: normal
+              maxRetries: 0
             models:
               - id: !!js process.env.DSH_MODEL ?? process.env.OLLAMA_MODEL ?? 'qwen3:8b'
                 input:
@@ -53,3 +56,7 @@
                   low: low
                   medium: medium
                   high: high
+
+- insert:
+    - id: dsh-bridge
+      name: !!js process.env.DSH_BRIDGE_PLUGIN

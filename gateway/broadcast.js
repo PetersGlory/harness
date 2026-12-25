@@ -20,4 +20,13 @@ async function broadcastToUser(userId, type, payload) {
   return envelope;
 }
 
-module.exports = { broadcastToUser };
+async function broadcastTransientToUser(userId, type, payload) {
+  const template = build(type, payload);
+  for (const ctx of registry.forUser(userId)) {
+    if (!ctx.ws || ctx.ws.readyState !== 1) continue;
+    const envelope = { ...template, seq: Number(ctx.connSeq) || 0 };
+    ctx.ws.send(JSON.stringify(envelope));
+  }
+}
+
+module.exports = { broadcastToUser, broadcastTransientToUser };

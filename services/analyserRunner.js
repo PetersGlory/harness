@@ -2,6 +2,8 @@ const memoryModel = require("../models/memoryModel");
 const analyserRunModel = require("../models/analyserRunModel");
 const { broadcastToUser } = require("../gateway/broadcast");
 const { streamChatParts } = require("../gateway/ollama");
+const dshEngine = require("./dshEngine");
+const { recordUsagePart } = require("./usageTracker");
 
 const KIND_EXT = { word: "md", excel: "csv", powerpoint: "ppt", pdf: "pdf" };
 const DOC_EXTENSIONS = ["md", "csv", "ppt", "pdf"];
@@ -148,32 +150,42 @@ function normalizeRows(parsed, columns) {
   return byDocument;
 }
 
-async function callModel({ system, message, signal }) {
-  let lastError;
-  for (let attempt = 0; attempt < ANALYSER_MAX_ATTEMPTS; attempt += 1) {
-    if (signal?.aborted) {
-      const error = new Error("aborted");
-      error.name = "AbortError";
-      throw error;
-    }
-    try {
-      let text = "";
-      for await (const part of streamChatParts({
-        message,
-        system,
-        signal,
-        think: false,
-      })) {
-        if (part.type === "content") text += part.text;
-      }
-      return text;
-    } catch (err) {
-      if (err.name === "AbortError" || signal?.aborted) throw err;
-      lastError = err;
-      await delay(200 * (attempt + 1));
-    }
+function abortRequest() {
+  const error = new Error("aborted");
+  error.name = "AbortError";
+  return error;
+}
+
+async function requestModel({ system, message, signal, userId, tenantId, useDsh }) {
+  let text = "";
+  let parts;
+  if (useDsh) {
+    parts = dshEngine.getDefaultEngine().streamChatParts({
+      tenantId,
+      userId,
+      message,
+      system,
+      think: false,
+      capability: "analyser",
+      tools: false,
+      signal,
+    });
+  } else {
+    parts = streamChatParts({
+      message,
+      system,
+      signal,
+      think: false,
+    });
   }
-  throw lastError || new Error("model failed");
+  for await (const part of parts) {
+    if (part.type === "usage") {
+      await recordUsagePart(userId, part);
+      continue;
+    }
+    if (part.type === "content") text += part.text;
+  }
+  return text;
 }
 
 function buildRows(documentIds, columns, results) {
@@ -203,6 +215,7 @@ async function startRun(runId) {
   if (activeRuns.has(runId)) return;
   const controller = new AbortController();
   activeRuns.set(runId, { controller, userId: run.userId });
+  const useDsh = dshEngine.isEnabled();
 
   try {
     const started = await analyserRunModel.beginRun(runId);
@@ -243,17 +256,33 @@ async function startRun(runId) {
         throw error;
       }
       const batch = documents.slice(index, index + ANALYSER_BATCH_DOCS);
-      const text = await callModel({
-        system: buildSystemPrompt(),
-        message: buildUserPrompt(columns, batch),
-        signal: controller.signal,
-      });
-      const parsed = parseModelOutput(text);
-      const normalized = normalizeRows(parsed, columns);
+      let normalized = null;
+      let lastError = null;
+      for (let attempt = 0; attempt < ANALYSER_MAX_ATTEMPTS; attempt += 1) {
+        if (controller.signal.aborted) throw abortRequest();
+        try {
+          const text = await requestModel({
+            system: buildSystemPrompt(),
+            message: buildUserPrompt(columns, batch),
+            signal: controller.signal,
+            userId: run.userId,
+            tenantId: run.tenantId,
+            useDsh,
+          });
+          const parsed = parseModelOutput(text);
+          normalized = normalizeRows(parsed, columns);
+          if (normalized) break;
+          lastError = new Error("The analyser model returned unreadable output.");
+          lastError.code = "invalid_model_output";
+        } catch (err) {
+          if (err.name === "AbortError" || controller.signal.aborted) throw err;
+          if (useDsh && err && err.retryable === false) throw err;
+          lastError = err;
+        }
+        if (attempt < ANALYSER_MAX_ATTEMPTS - 1) await delay(200 * (attempt + 1));
+      }
       if (!normalized) {
-        const error = new Error("The analyser model returned unreadable output.");
-        error.code = "invalid_model_output";
-        throw error;
+        throw lastError || new Error("The analyser model returned unreadable output.");
       }
       for (const doc of batch) {
         results.set(doc.id, normalized.get(doc.id) || {});

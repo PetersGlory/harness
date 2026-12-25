@@ -17,6 +17,7 @@ const attachmentRoutes = require("./routes/attachmentRoutes");
 const authController = require("./controllers/userControllers/authController");
 const { attachGateway } = require("./gateway/server");
 const { completeChat } = require("./gateway/ollama");
+const { recordUsagePart } = require("./services/usageTracker");
 const routineScheduler = require("./services/routineScheduler");
 const attachmentCleanup = require("./services/attachmentCleanup");
 const dshEngine = require("./services/dshEngine");
@@ -62,23 +63,50 @@ function createApp() {
 
   app.post("/api/chat", async (req, res) => {
     try {
-      if (process.env.CHAT_REQUIRE_AUTH === "true") {
-        const header = req.headers.authorization || "";
+      const header = req.headers.authorization || "";
+      let auth = null;
+      if (header) {
         const token = header.startsWith("Bearer ") ? header.slice(7) : "";
         try {
-          req.auth = verifyAccess(token);
+          auth = verifyAccess(token);
         } catch {
           return res.status(401).json({ error: "Unauthorized" });
         }
+        if (
+          !auth ||
+          typeof auth.sub !== "string" ||
+          !auth.sub ||
+          typeof auth.tenantId !== "string" ||
+          !auth.tenantId
+        ) {
+          return res.status(401).json({ error: "Unauthorized" });
+        }
+      } else if (process.env.CHAT_REQUIRE_AUTH === "true") {
+        return res.status(401).json({ error: "Unauthorized" });
       }
+      req.auth = auth;
 
       const { message, system } = req.body || {};
       if (!message || typeof message !== "string") {
         return res.status(400).json({ error: "Message is required" });
       }
 
-      const { response } = await completeChat({ message, system });
-      return res.json({ response });
+      let content;
+      if (auth && dshEngine.isEnabled()) {
+        const result = await dshEngine.completeChat({
+          tenantId: auth.tenantId,
+          userId: auth.sub,
+          message,
+          system,
+          onUsage: (part) => recordUsagePart(auth.sub, part),
+        });
+        content = result.content;
+      } else {
+        const result = await completeChat({ message, system });
+        if (auth && result.usage) await recordUsagePart(auth.sub, result.usage);
+        content = result.content;
+      }
+      return res.json({ response: content });
     } catch (err) {
       console.error("chat failed:", err.message, err.cause || "");
       return res.status(500).json({ error: "AI service failed" });

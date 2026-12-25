@@ -2,6 +2,8 @@ const fs = require("node:fs");
 const fsp = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
+const crypto = require("node:crypto");
+const { createDshBridge } = require("./dshBridge");
 
 const DEFAULT_MODEL = "qwen3:8b";
 const DEFAULT_OPENAI_URL = "http://127.0.0.1:11434/v1";
@@ -52,6 +54,8 @@ const SAFE_CHILD_ENV_KEYS = [
   "TZ",
 ];
 const PATCH_PATH = path.join(__dirname, "..", "scripts", "dsh-locked.patch.yml");
+const BRIDGE_PLUGIN_PATH = path.join(__dirname, "..", "scripts", "dsh-bridge-plugin.mjs");
+const MAX_EVENT_QUEUE = 2048;
 
 function readPackageVersion() {
   try {
@@ -170,6 +174,7 @@ function readConfig(env = process.env, harnessFactory = null) {
   const homeRoot = expandHome(env.DSH_HOME_ROOT || path.join(os.homedir(), ".harness", "dsh"));
   if (!homeRoot) errors.push("DSH_HOME_ROOT is invalid");
   if (!fs.existsSync(PATCH_PATH)) errors.push("DSH locked profile patch is missing");
+  if (!fs.existsSync(BRIDGE_PLUGIN_PATH)) errors.push("DSH bridge plugin is missing");
 
   return {
     enabled,
@@ -187,6 +192,7 @@ function readConfig(env = process.env, harnessFactory = null) {
     initializeTimeoutMs,
     homeRoot,
     patchPath: PATCH_PATH,
+    bridgePluginPath: BRIDGE_PLUGIN_PATH,
     systemPrompt: env.DSH_SYSTEM_PROMPT || DEFAULT_SYSTEM_PROMPT,
     harnessFactory,
   };
@@ -365,7 +371,7 @@ function extractAssistantResult(result) {
   };
 }
 
-function buildChildEnv(config) {
+function buildChildEnv(config, bridge = null, toolsEnabled = false) {
   const env = {};
   for (const key of SAFE_CHILD_ENV_KEYS) {
     if (process.env[key] !== undefined) env[key] = process.env[key];
@@ -375,6 +381,12 @@ function buildChildEnv(config) {
   env.DSH_MODEL = config.model;
   env.OLLAMA_NUM_CTX = String(config.contextWindow);
   env.DSH_SYSTEM_PROMPT = config.systemPrompt;
+  env.DSH_BRIDGE_PLUGIN = config.bridgePluginPath;
+  env.DSH_BRIDGE_TOOLS = toolsEnabled ? "true" : "false";
+  if (bridge) {
+    env.DSH_BRIDGE_URL = bridge.url;
+    env.DSH_BRIDGE_TOKEN = bridge.token;
+  }
   delete env.NODE_OPTIONS;
   return env;
 }
@@ -433,7 +445,7 @@ function mapTurnError(error) {
   });
 }
 
-function raceWithGuard(promise, { signal, timeoutMs }) {
+function raceWithGuard(promise, { signal, timeoutMs, onTimeout }) {
   return new Promise((resolve, reject) => {
     let settled = false;
     let timer = null;
@@ -456,6 +468,12 @@ function raceWithGuard(promise, { signal, timeoutMs }) {
       signal.addEventListener("abort", onAbort, { once: true });
     }
     timer = setTimeout(() => {
+      if (typeof onTimeout === "function") {
+        try {
+          onTimeout();
+        } catch {
+        }
+      }
       settle(
         reject,
         new DshError("dsh_timeout", "DeepSeek Harness request timed out", { retryable: true })
@@ -469,8 +487,89 @@ function raceWithGuard(promise, { signal, timeoutMs }) {
   });
 }
 
-function runtimeKey(tenantId, userId, think) {
-  return `${tenantId}:${userId}:${think ? "think" : "plain"}`;
+function normalizeCapability(value) {
+  const raw = typeof value === "string" ? value.trim().toLowerCase() : "";
+  const cleaned = raw.replace(/[^a-z0-9_-]/g, "").slice(0, 32);
+  return cleaned || "ask";
+}
+
+function runtimeKey(tenantId, userId, think, capability, toolsEnabled) {
+  return `${tenantId}:${userId}:${think ? "think" : "plain"}:${capability}:${toolsEnabled ? "tools" : "notools"}`;
+}
+
+function normalizeUsage(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const usage = {};
+  for (const key of [
+    "inputTokens",
+    "outputTokens",
+    "totalTokens",
+    "cacheReadTokens",
+    "cacheWriteTokens",
+    "reasoningTokens",
+  ]) {
+    const value = raw[key];
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+      usage[key] = Math.floor(value);
+    }
+  }
+  if (usage.inputTokens === undefined || usage.outputTokens === undefined) return null;
+  return usage;
+}
+
+function makeUsagePart(raw) {
+  const usage = normalizeUsage(raw);
+  if (!usage) return null;
+  const input =
+    usage.inputTokens +
+    (usage.cacheReadTokens || 0) +
+    (usage.cacheWriteTokens || 0);
+  return {
+    type: "usage",
+    input,
+    output: usage.outputTokens,
+    inputTokens: input,
+    outputTokens: usage.outputTokens,
+    usage,
+  };
+}
+
+function extractRunUsage(result) {
+  const events = Array.isArray(result?.events) ? result.events : [];
+  let found = false;
+  const total = {};
+  for (const event of events) {
+    if (event?.type !== "assistant/message") continue;
+    const usage = normalizeUsage(event.data?.usage);
+    if (!usage) continue;
+    found = true;
+    for (const [key, value] of Object.entries(usage)) {
+      total[key] = (total[key] || 0) + value;
+    }
+  }
+  return found ? total : null;
+}
+
+function createAsyncQueue() {
+  const items = [];
+  const waiters = [];
+  return {
+    push(item) {
+      const waiter = waiters.shift();
+      if (waiter) {
+        waiter(item);
+        return;
+      }
+      items.push(item);
+    },
+    shift() {
+      if (items.length) return Promise.resolve(items.shift());
+      return new Promise((resolve) => waiters.push(resolve));
+    },
+    get size() {
+      return items.length;
+    },
+  };
 }
 
 function createDshEngine({ env = process.env, harnessFactory = null } = {}) {
@@ -531,13 +630,15 @@ function createDshEngine({ env = process.env, harnessFactory = null } = {}) {
     return factoryPromise;
   }
 
-  function createRecord(tenant, key, userId, think) {
+  function createRecord(tenant, key, userId, think, capability, toolsEnabled) {
     return {
       key,
       tenant,
       tenantId: tenant.id,
       userId,
       think,
+      capability,
+      toolsEnabled,
       busy: false,
       warming: false,
       closed: false,
@@ -548,6 +649,8 @@ function createDshEngine({ env = process.env, harnessFactory = null } = {}) {
       workspace: null,
       idleTimer: null,
       lastUsedAt: Date.now(),
+      bridge: null,
+      activeRun: null,
     };
   }
 
@@ -562,7 +665,7 @@ function createDshEngine({ env = process.env, harnessFactory = null } = {}) {
     return tenant.runtimes.size + tenant.closing;
   }
 
-  function tryTakeRuntime(tenant, key, userId, think) {
+  function tryTakeRuntime(tenant, key, userId, think, capability, toolsEnabled) {
     const existing = tenant.runtimes.get(key);
     if (existing && !existing.closed) {
       if (existing.busy) return null;
@@ -572,7 +675,7 @@ function createDshEngine({ env = process.env, harnessFactory = null } = {}) {
       return existing;
     }
     if (processCount(tenant) >= config.maxProcesses) return null;
-    const record = createRecord(tenant, key, userId, think);
+    const record = createRecord(tenant, key, userId, think, capability, toolsEnabled);
     record.busy = true;
     tenant.runtimes.set(key, record);
     return record;
@@ -658,7 +761,14 @@ function createDshEngine({ env = process.env, harnessFactory = null } = {}) {
             index -= 1;
             continue;
           }
-          const record = tryTakeRuntime(tenant, waiter.key, waiter.userId, waiter.think);
+          const record = tryTakeRuntime(
+            tenant,
+            waiter.key,
+            waiter.userId,
+            waiter.think,
+            waiter.capability,
+            waiter.toolsEnabled
+          );
           if (!record) continue;
           tenant.queue.splice(index, 1);
           settleWaiter(waiter, waiter.resolve, record);
@@ -688,6 +798,14 @@ function createDshEngine({ env = process.env, harnessFactory = null } = {}) {
     record.closed = true;
     clearIdle(record);
     const tenant = record.tenant;
+    const activeRun = record.activeRun;
+    record.activeRun = null;
+    if (activeRun && typeof activeRun.cancel === "function") {
+      try {
+        activeRun.cancel();
+      } catch {
+      }
+    }
     let counted = false;
     if (tenant.runtimes.get(record.key) === record) {
       tenant.runtimes.delete(record.key);
@@ -699,6 +817,14 @@ function createDshEngine({ env = process.env, harnessFactory = null } = {}) {
         if (record.harness && typeof record.harness.close === "function") {
           try {
             await record.harness.close();
+          } catch {
+          }
+        }
+        const bridge = record.bridge;
+        record.bridge = null;
+        if (bridge && typeof bridge.close === "function") {
+          try {
+            await bridge.close();
           } catch {
           }
         }
@@ -727,7 +853,14 @@ function createDshEngine({ env = process.env, harnessFactory = null } = {}) {
     const tenant = previous.tenant;
     if (tenant.queue.length > 0 || tenant.runtimes.has(previous.key)) return;
     if (processCount(tenant) >= config.maxProcesses) return;
-    const replacement = createRecord(tenant, previous.key, previous.userId, previous.think);
+    const replacement = createRecord(
+      tenant,
+      previous.key,
+      previous.userId,
+      previous.think,
+      previous.capability,
+      previous.toolsEnabled
+    );
     replacement.warming = true;
     tenant.runtimes.set(replacement.key, replacement);
     ensureStarted(replacement)
@@ -750,7 +883,7 @@ function createDshEngine({ env = process.env, harnessFactory = null } = {}) {
     return Boolean(config.enabled && config.valid && !shuttingDown);
   }
 
-  async function acquireRuntime(tenantId, userId, think, signal) {
+  async function acquireRuntime(tenantId, userId, think, capability, toolsEnabled, signal) {
     if (shuttingDown) {
       throw new DshError("dsh_runtime_failed", "DeepSeek Harness is shutting down", {
         retryable: true,
@@ -764,8 +897,15 @@ function createDshEngine({ env = process.env, harnessFactory = null } = {}) {
     }
     if (signal?.aborted) throw abortError();
     const tenant = getTenant(tenantId);
-    const key = runtimeKey(tenantId, userId, think);
-    const direct = tryTakeRuntime(tenant, key, userId, think);
+    const key = runtimeKey(tenantId, userId, think, capability, toolsEnabled);
+    const direct = tryTakeRuntime(
+      tenant,
+      key,
+      userId,
+      think,
+      capability,
+      toolsEnabled
+    );
     if (direct) return direct;
     if (tenant.queue.length >= config.maxQueue) {
       throw new DshError("dsh_busy", "DeepSeek Harness is busy; please try again later", {
@@ -777,6 +917,8 @@ function createDshEngine({ env = process.env, harnessFactory = null } = {}) {
         key,
         userId,
         think,
+        capability,
+        toolsEnabled,
         signal,
         resolve,
         reject,
@@ -815,6 +957,16 @@ function createDshEngine({ env = process.env, harnessFactory = null } = {}) {
         throw mapStartError(error);
       }
     }
+    const closeBridge = async () => {
+      const bridge = record.bridge;
+      record.bridge = null;
+      if (bridge && typeof bridge.close === "function") {
+        try {
+          await bridge.close();
+        } catch {
+        }
+      }
+    };
     const failClosedStart = async (harness = null) => {
       if (harness && typeof harness.close === "function") {
         try {
@@ -822,6 +974,7 @@ function createDshEngine({ env = process.env, harnessFactory = null } = {}) {
         } catch {
         }
       }
+      await closeBridge();
       if (!harness && record.rootDir) {
         try {
           await fsp.rm(record.rootDir, { recursive: true, force: true });
@@ -833,11 +986,44 @@ function createDshEngine({ env = process.env, harnessFactory = null } = {}) {
         runtimeLost: true,
       });
     };
+    const ensureBridge = async () => {
+      if (record.bridge) return record.bridge;
+      const bridge = createDshBridge({
+        onEvent: (payload) => {
+          const run = record.activeRun;
+          if (run && typeof run.receiveEvent === "function") run.receiveEvent(payload);
+        },
+        onToolCall: (call) => {
+          const run = record.activeRun;
+          if (!record.toolsEnabled || !run || typeof run.onToolCall !== "function") {
+            return {
+              ok: false,
+              error: { code: "tool_unavailable", message: "Tool is unavailable" },
+            };
+          }
+          return run.onToolCall({ ...call, signal: run.signal });
+        },
+      });
+      record.bridge = bridge;
+      try {
+        await bridge.start();
+      } catch (error) {
+        if (record.bridge === bridge) record.bridge = null;
+        try {
+          await bridge.close();
+        } catch {
+        }
+        throw error;
+      }
+      return bridge;
+    };
     record.startPromise = (async () => {
       if (record.closed) await failClosedStart();
       const factory = await resolveFactory();
       if (record.closed) await failClosedStart();
       await prepareRuntimeDirs(record);
+      if (record.closed) await failClosedStart();
+      const bridge = await ensureBridge();
       if (record.closed) await failClosedStart();
       const options = {
         profile: "sdk-minimal",
@@ -845,7 +1031,7 @@ function createDshEngine({ env = process.env, harnessFactory = null } = {}) {
         dshHome: record.dshHome,
         cwd: record.workspace,
         processCwd: record.workspace,
-        env: buildChildEnv(config),
+        env: buildChildEnv(config, bridge, record.toolsEnabled),
         provider: "ollama",
         model: config.model,
         reasoningEffort: record.think ? "medium" : "off",
@@ -894,6 +1080,9 @@ function createDshEngine({ env = process.env, harnessFactory = null } = {}) {
       attachmentContext = null,
       think = false,
       signal,
+      capability = "ask",
+      tools = false,
+      onToolCall,
     } = options;
     if (typeof tenantId !== "string" || !tenantId || typeof userId !== "string" || !userId) {
       throw new DshError("dsh_invalid_config", "DeepSeek Harness requires a tenant and user");
@@ -901,6 +1090,8 @@ function createDshEngine({ env = process.env, harnessFactory = null } = {}) {
     if (typeof message !== "string") {
       throw new DshError("dsh_invalid_config", "DeepSeek Harness requires a message");
     }
+    const capabilityName = normalizeCapability(capability);
+    const toolsEnabled = tools === true;
 
     const built = buildPrompt({
       message,
@@ -912,7 +1103,14 @@ function createDshEngine({ env = process.env, harnessFactory = null } = {}) {
     const tenant = getTenant(tenantId);
     let record;
     try {
-      record = await acquireRuntime(tenantId, userId, Boolean(think), signal);
+      record = await acquireRuntime(
+        tenantId,
+        userId,
+        Boolean(think),
+        capabilityName,
+        toolsEnabled,
+        signal
+      );
     } catch (error) {
       const mapped = mapTurnError(error);
       if (mapped.name !== "AbortError") tenant.lastError = sanitizeError(mapped);
@@ -921,16 +1119,161 @@ function createDshEngine({ env = process.env, harnessFactory = null } = {}) {
 
     let discard = false;
     let replacement = false;
+    let activeRun = null;
+    let completedRun = false;
+    let onExternalAbort = null;
     try {
       if (signal?.aborted) throw abortError();
       const harness = await ensureStarted(record);
       if (signal?.aborted) throw abortError();
-      const session = harness.session();
+      if (built.noticeText) {
+        yield { type: "notice", text: built.noticeText };
+      }
+      if (signal?.aborted) throw abortError();
+
+      const sessionId = `session-${crypto.randomUUID().replace(/-/g, "")}`;
+      const eventQueue = createAsyncQueue();
+      const runController = new AbortController();
+      let runSettled = false;
+      let lastSeq = 0;
+      let streamGap = false;
+      let liveContentEmitted = false;
+      let emittedText = "";
+      let emittedReasoning = "";
+      let activeAttempt = null;
+      let lastRevision = null;
+      const countedAttempts = new Set();
+
+      onExternalAbort = () => {
+        try {
+          runController.abort();
+        } catch {
+        }
+      };
+      if (signal) signal.addEventListener("abort", onExternalAbort, { once: true });
+
+      activeRun = {
+        signal: runController.signal,
+        receiveEvent(payload) {
+          if (!payload || typeof payload !== "object" || payload.sessionId !== sessionId) return;
+          if (eventQueue.size >= MAX_EVENT_QUEUE) {
+            streamGap = true;
+            return;
+          }
+          eventQueue.push({ kind: "event", payload });
+        },
+        onToolCall: typeof onToolCall === "function" ? onToolCall : null,
+        cancel() {
+          if (!runController.signal.aborted) runController.abort();
+        },
+      };
+      record.activeRun = activeRun;
+
+      const session = harness.session(sessionId);
       const runPromise = Promise.resolve().then(() => session.run(built.promptText));
-      const result = await raceWithGuard(runPromise, {
+      const guarded = raceWithGuard(runPromise, {
         signal,
         timeoutMs: config.turnTimeoutMs,
+        onTimeout: () => {
+          if (!runController.signal.aborted) runController.abort();
+        },
       });
+      guarded.then(
+        (result) => {
+          if (runSettled) return;
+          runSettled = true;
+          eventQueue.push({ kind: "settled", result });
+        },
+        (error) => {
+          if (runSettled) return;
+          runSettled = true;
+          eventQueue.push({ kind: "settled", error });
+        }
+      );
+
+      const acceptFrame = (payload) => {
+        const attemptId = payload.attemptId;
+        if (typeof attemptId !== "string" || !attemptId) return false;
+        if (activeAttempt === null) {
+          activeAttempt = attemptId;
+          lastRevision = null;
+        } else if (activeAttempt !== attemptId) {
+          if (liveContentEmitted) return false;
+          activeAttempt = attemptId;
+          lastRevision = null;
+        }
+        const revision = payload.revision;
+        if (!Number.isInteger(revision) || revision < 1) {
+          streamGap = true;
+          return false;
+        }
+        if (lastRevision === null) {
+          lastRevision = revision;
+          return true;
+        }
+        if (revision === lastRevision + 1) {
+          lastRevision = revision;
+          return true;
+        }
+        if (revision === 1) {
+          lastRevision = 1;
+          return true;
+        }
+        streamGap = true;
+        return false;
+      };
+
+      let settledError = null;
+      let result = null;
+      while (true) {
+        const item = await eventQueue.shift();
+        if (item.kind === "settled") {
+          completedRun = true;
+          if (item.error) settledError = item.error;
+          else result = item.result;
+          break;
+        }
+        const payload = item.payload;
+        if (!payload || typeof payload !== "object") continue;
+        const seq = payload.seq;
+        if (!Number.isInteger(seq) || seq < 1 || seq <= lastSeq) continue;
+        if (seq !== lastSeq + 1) streamGap = true;
+        lastSeq = seq;
+        const type = payload.type;
+        if (type === "start" || type === "end") {
+          acceptFrame(payload);
+          continue;
+        }
+        if (type !== "chunk") continue;
+        const chunk = payload.chunk;
+        if (!chunk || typeof chunk !== "object") continue;
+        if (chunk.type === "usage") {
+          const attemptId = payload.attemptId;
+          if (typeof attemptId !== "string" || !attemptId) continue;
+          if (countedAttempts.has(attemptId)) continue;
+          const part = makeUsagePart(chunk.usage);
+          if (part) {
+            countedAttempts.add(attemptId);
+            yield part;
+          }
+          continue;
+        }
+        if (!acceptFrame(payload)) continue;
+        if (chunk.type === "text-delta") {
+          if (typeof chunk.text !== "string" || !chunk.text) continue;
+          if (streamGap) continue;
+          liveContentEmitted = true;
+          emittedText += chunk.text;
+          yield { type: "content", text: chunk.text };
+        } else if (chunk.type === "reasoning-delta") {
+          if (!think || typeof chunk.text !== "string" || !chunk.text) continue;
+          if (streamGap || liveContentEmitted) continue;
+          emittedReasoning += chunk.text;
+          yield { type: "thinking", text: chunk.text };
+        }
+      }
+
+      if (settledError) throw settledError;
       if (result?.finishReason === "error") {
         throw new DshError(
           "dsh_runtime_failed",
@@ -944,17 +1287,36 @@ function createDshEngine({ env = process.env, harnessFactory = null } = {}) {
           retryable: true,
         });
       }
+
       const assistant = extractAssistantResult(result);
-      tenant.lastError = null;
-      if (built.noticeText) {
-        yield { type: "notice", text: built.noticeText };
-      }
-      if (think && assistant.reasoning) {
-        yield { type: "thinking", text: assistant.reasoning };
+      if (think && assistant.reasoning && !liveContentEmitted) {
+        if (!emittedReasoning) {
+          emittedReasoning = assistant.reasoning;
+          yield { type: "thinking", text: assistant.reasoning };
+        } else if (assistant.reasoning.startsWith(emittedReasoning)) {
+          const suffix = assistant.reasoning.slice(emittedReasoning.length);
+          if (suffix) {
+            emittedReasoning = assistant.reasoning;
+            yield { type: "thinking", text: suffix };
+          }
+        }
       }
       if (assistant.text) {
-        yield { type: "content", text: assistant.text };
+        let missing = "";
+        if (!emittedText) {
+          emittedText = assistant.text;
+          missing = assistant.text;
+        } else if (assistant.text.startsWith(emittedText)) {
+          missing = assistant.text.slice(emittedText.length);
+          emittedText = assistant.text;
+        }
+        if (missing) yield { type: "content", text: missing };
       }
+      if (countedAttempts.size === 0) {
+        const usagePart = makeUsagePart(extractRunUsage(result));
+        if (usagePart) yield usagePart;
+      }
+      tenant.lastError = null;
     } catch (error) {
       const mapped = mapTurnError(error);
       if (mapped.name === "AbortError") {
@@ -964,6 +1326,7 @@ function createDshEngine({ env = process.env, harnessFactory = null } = {}) {
         if (
           mapped.code === "dsh_timeout" ||
           mapped.code === "dsh_start_failed" ||
+          mapped.code === "dsh_node_unsupported" ||
           (mapped.code === "dsh_runtime_failed" && mapped.runtimeLost)
         ) {
           discard = true;
@@ -975,8 +1338,35 @@ function createDshEngine({ env = process.env, harnessFactory = null } = {}) {
       }
       throw mapped;
     } finally {
-      releaseRuntime(record);
+      if (signal && onExternalAbort) {
+        signal.removeEventListener("abort", onExternalAbort);
+      }
+      if (record.activeRun === activeRun) record.activeRun = null;
+      if (!completedRun && activeRun) {
+        activeRun.cancel();
+        await discardRuntime(record, { replacement: false }).catch(() => {});
+      } else {
+        releaseRuntime(record);
+      }
     }
+  }
+
+  async function completeChat(options = {}) {
+    const { onUsage, ...streamOptions } = options;
+    let content = "";
+    for await (const part of streamChatParts({
+      ...streamOptions,
+      capability: "chat",
+      tools: false,
+      think: Boolean(options.think),
+    })) {
+      if (part.type === "usage") {
+        if (typeof onUsage === "function") await onUsage(part);
+        continue;
+      }
+      if (part.type === "content" || part.type === "notice") content += part.text;
+    }
+    return { content };
   }
 
   function getStatus(tenantId) {
@@ -1042,6 +1432,7 @@ function createDshEngine({ env = process.env, harnessFactory = null } = {}) {
   return {
     config,
     streamChatParts,
+    completeChat,
     getStatus,
     shutdown,
     isEnabled: () => config.enabled,
@@ -1070,6 +1461,10 @@ async function shutdown() {
   await engine.shutdown();
 }
 
+async function completeChat(options = {}) {
+  return getDefaultEngine().completeChat(options);
+}
+
 function setDefaultEngineForTests(engine) {
   defaultEngine = engine;
 }
@@ -1085,6 +1480,7 @@ module.exports = {
   isSupportedNodeVersion,
   createDshEngine,
   getDefaultEngine,
+  completeChat,
   getStatus,
   shutdown,
   setDefaultEngineForTests,

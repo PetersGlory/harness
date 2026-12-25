@@ -10,6 +10,8 @@ const { broadcastToUser } = require("../gateway/broadcast");
 const policyEngine = require("./policyEngine");
 const toolRegistry = require("./toolRegistry");
 const { completeChat } = require("../gateway/ollama");
+const dshEngine = require("./dshEngine");
+const { recordUsagePart } = require("./usageTracker");
 
 const APPROVAL_TTL_MS = Number(process.env.APPROVAL_TTL_MS || 60000);
 const TOOL_TTL_MS = Number(process.env.TOOL_TTL_MS || 120000);
@@ -59,12 +61,20 @@ const TOOL_SPECS = {
   },
 };
 
+const DSH_TOOL_NAMES = {
+  system_info: "system.info",
+  file_read: "file.read",
+  file_write: "file.write",
+  system_notify: "system.notify",
+};
+
 const approvals = new Map();
 const toolCalls = new Map();
 const waitingForDevice = new Map();
 const approvedForTask = new Map();
 const cancelledTasks = new Set();
 const taskPlans = new Map();
+const taskControllers = new Map();
 
 function emit(userId, type, payload) {
   return broadcastToUser(userId, type, payload);
@@ -147,7 +157,7 @@ function normalizeToolCall(toolCall) {
   return { name, params: args };
 }
 
-async function suggestToolSpecs({ text, system }) {
+async function suggestToolSpecs({ text, system, userId }) {
   const toolPrompt = [
     "You are in Act mode.",
     "Choose a tool only when it is needed to perform the user's request.",
@@ -164,6 +174,7 @@ async function suggestToolSpecs({ text, system }) {
       tools: buildToolDefinitions(),
       think: false,
     });
+    if (userId && result.usage) await recordUsagePart(userId, result.usage);
     const specs = [];
     for (const call of result.toolCalls || []) {
       const spec = normalizeToolCall(call);
@@ -314,26 +325,40 @@ async function invokeDesktop(task, spec, callId) {
   });
 }
 
-async function executeTool(task, spec, decision) {
-  const callId = uuid();
+async function performToolCall(task, spec, callId) {
   const started = Date.now();
   await taskModel.updateStatus(task.id, "running");
   await emitTask(task, "running");
+  let argsSummary = "{}";
+  try {
+    argsSummary = JSON.stringify(spec.params || {}).slice(0, 200);
+  } catch {
+  }
   await emit(task.user_id, "tool.call", {
     callId,
     taskId: task.id,
     tool: spec.name,
     phase: "started",
-    argsSummary: JSON.stringify(spec.params || {}).slice(0, 200),
+    argsSummary,
   });
   await usageModel.increment(task.user_id, "tool_calls", 1);
 
   let result;
-  if (toolRegistry.isServerSide(spec.name)) {
-    result = { status: "ok", result: toolRegistry.runServer(spec.name, spec.params) };
-  } else {
-    result = await invokeDesktop(task, spec, callId);
-    await usageModel.increment(task.user_id, "desktop_actions", 1);
+  try {
+    if (toolRegistry.isServerSide(spec.name)) {
+      result = { status: "ok", result: toolRegistry.runServer(spec.name, spec.params) };
+    } else {
+      result = await invokeDesktop(task, spec, callId);
+      await usageModel.increment(task.user_id, "desktop_actions", 1);
+    }
+  } catch (err) {
+    result = {
+      status: "error",
+      error: err?.reason || err?.message || "tool_failed",
+    };
+  }
+  if (!result || typeof result !== "object") {
+    result = { status: "ok", result };
   }
 
   await emit(task.user_id, "tool.call", {
@@ -347,13 +372,184 @@ async function executeTool(task, spec, decision) {
 
   const totals = await usageModel.totals(task.user_id);
   await emit(task.user_id, "usage.update", totals);
+  return result;
+}
 
+async function executeTool(task, spec) {
+  const callId = uuid();
+  const result = await performToolCall(task, spec, callId);
   if (result.status && result.status !== "ok") {
     throw Object.assign(new Error(result.error || "tool_failed"), {
       reason: result.error || "tool_failed",
     });
   }
   return result;
+}
+
+function mapDshToolName(name) {
+  if (typeof name !== "string" || !name) return null;
+  if (DSH_TOOL_NAMES[name]) return DSH_TOOL_NAMES[name];
+  return toolRegistry.isKnown(name) ? name : null;
+}
+
+function dshToolFailure(code, message) {
+  return { ok: false, error: { code, message } };
+}
+
+async function restoreTaskRunning(task) {
+  if (cancelledTasks.has(task.id)) return false;
+  const current = await taskModel.get(task.id);
+  if (!current || TERMINAL.has(current.status)) return false;
+  await taskModel.updateStatus(task.id, "running");
+  await emitTask(task, "running");
+  return true;
+}
+
+async function handleDshToolCall(task, call, policy, signal) {
+  const name = mapDshToolName(call?.name);
+  if (!name) return dshToolFailure("unknown_tool", "Unknown tool");
+  if (signal?.aborted || cancelledTasks.has(task.id)) {
+    return dshToolFailure("cancelled", "Task was cancelled");
+  }
+
+  const args =
+    call?.args && typeof call.args === "object" && !Array.isArray(call.args)
+      ? call.args
+      : {};
+  const spec = { name, params: args };
+  const decision = policyEngine.evaluate(policy, name);
+  if (!decision.allowed) {
+    return dshToolFailure(
+      decision.reason === "unknown_tool" ? "unknown_tool" : "policy_denied",
+      "Tool call denied by policy"
+    );
+  }
+
+  const preApproved = approvedForTask.get(task.id)?.has(name);
+  if (decision.requiresApproval && !preApproved) {
+    const approval = await requestApproval(task, spec, decision);
+    if (!approval.ok) {
+      if (approval.reason === "cancelled") {
+        return dshToolFailure("approval_cancelled", "Tool approval was cancelled");
+      }
+      await restoreTaskRunning(task);
+      if (approval.reason === "timeout") {
+        return dshToolFailure("approval_timeout", "Tool approval timed out");
+      }
+      return dshToolFailure("approval_denied", "Tool approval was denied");
+    }
+  }
+
+  if (signal?.aborted || cancelledTasks.has(task.id)) {
+    return dshToolFailure("cancelled", "Task was cancelled");
+  }
+  const result = await performToolCall(task, spec, uuid());
+  if (result.status === "ok") {
+    return { ok: true, result: result.result === undefined ? null : result.result };
+  }
+  const error = typeof result.error === "string" ? result.error : "tool_failed";
+  if (error === "tool_timeout") {
+    return dshToolFailure("tool_timeout", "Tool execution timed out");
+  }
+  if (error === "cancelled") {
+    return dshToolFailure("cancelled", "Tool execution was cancelled");
+  }
+  return dshToolFailure("tool_failed", "Tool execution failed");
+}
+
+function taskHistoryFromRows(rows, excludedIds) {
+  const history = [];
+  for (const row of rows || []) {
+    if (!row || excludedIds.has(row.id)) continue;
+    if (row.role !== "user" && row.role !== "assistant") continue;
+    if (typeof row.text !== "string" || !row.text.trim()) continue;
+    history.push({ role: row.role, text: row.text });
+  }
+  return history;
+}
+
+async function loadTaskHistory(task, userMessageId) {
+  if (!task.conversation_id) return [];
+  try {
+    const rows = await chatModel.listRecentMessages(
+      task.conversation_id,
+      task.user_id,
+      500
+    );
+    const excluded = new Set();
+    if (userMessageId) excluded.add(userMessageId);
+    return taskHistoryFromRows(rows, excluded);
+  } catch (err) {
+    console.error("dsh task history load failed", err.message);
+    return [];
+  }
+}
+
+async function runDshTask(
+  task,
+  { text, system, attachmentContext = null, userMessageId, toolsEnabled = true } = {}
+) {
+  const controller = new AbortController();
+  taskControllers.set(task.id, controller);
+  try {
+    if (!task.tenant_id) task.tenant_id = await tenantOf(task);
+    let policy = null;
+    try {
+      policy = await policyModel.effective(task.tenant_id, task.user_id);
+    } catch (err) {
+      console.error("dsh task policy lookup failed", err.message);
+    }
+    const think = policy?.document?.thinking === true;
+    const history = await loadTaskHistory(task, userMessageId);
+    await taskModel.updateStatus(task.id, "running");
+    await emitTask(task, "running");
+
+    let content = "";
+    const parts = dshEngine.getDefaultEngine().streamChatParts({
+      tenantId: task.tenant_id,
+      userId: task.user_id,
+      message: typeof text === "string" ? text : "",
+      system: system || undefined,
+      history,
+      attachmentContext,
+      think,
+      capability: "act",
+      tools: toolsEnabled !== false,
+      onToolCall: (call) => handleDshToolCall(task, call, policy, controller.signal),
+      signal: controller.signal,
+    });
+    for await (const part of parts) {
+      if (part.type === "usage") {
+        await recordUsagePart(task.user_id, part);
+        continue;
+      }
+      if (part.type === "content" || part.type === "notice") {
+        content += part.text;
+      }
+    }
+    const current = await taskModel.get(task.id);
+    if (!current || TERMINAL.has(current.status) || cancelledTasks.has(task.id)) {
+      return { ok: false };
+    }
+    await completeTask(task, "completed", content || "Task completed.");
+    return { ok: true };
+  } catch (err) {
+    if (err.name === "AbortError" || controller.signal.aborted || cancelledTasks.has(task.id)) {
+      return { ok: false };
+    }
+    const current = await taskModel.get(task.id).catch(() => null);
+    if (current && TERMINAL.has(current.status)) return { ok: false };
+    const detail = dshEngine.isDshError(err)
+      ? typeof err.code === "string"
+        ? err.code
+        : "dsh_runtime_failed"
+      : err?.reason || err?.message || "task_failed";
+    console.error("dsh act task failed", detail);
+    await completeTask(task, "failed", detail).catch(() => {});
+    return { ok: false };
+  } finally {
+    if (taskControllers.get(task.id) === controller) taskControllers.delete(task.id);
+  }
 }
 
 async function completeTask(task, status, detail, { skipMessage = false } = {}) {
@@ -398,7 +594,10 @@ async function runTask(task, specs, { text, explanation }) {
       await completeTask(task, "completed", explanation || NO_TOOL_MATCH_TEXT);
       return;
     }
-    const policy = await policyModel.effective(task.tenant_id || (await tenantOf(task)));
+    const policy = await policyModel.effective(
+      task.tenant_id || (await tenantOf(task)),
+      task.user_id
+    );
     for (const spec of specs) {
       const decision = policyEngine.evaluate(policy, spec.name);
       if (!decision.allowed) {
@@ -448,12 +647,23 @@ async function startTask({
   specs: providedSpecs,
   explanation,
   system,
+  useDsh = false,
+  attachmentContext = null,
+  userMessageId = null,
+  toolsEnabled,
 }) {
-  let specs = Array.isArray(providedSpecs) ? providedSpecs : detectTools(text, tool);
+  const explicitSpecs = Array.isArray(providedSpecs);
+  let specs = explicitSpecs ? providedSpecs : detectTools(text, tool);
   let resolvedExplanation = explanation || "";
-  if (!specs.length && providedSpecs === undefined && (!tool || !tool.name)) {
+  const hasExplicitTool = Boolean(tool && tool.name);
+  const modeAct = (mode || "act") !== "ask";
+  const dshAct =
+    useDsh ||
+    (dshEngine.isEnabled() && modeAct && !specs.length && !hasExplicitTool && !explicitSpecs);
+
+  if (!specs.length && !dshAct && !explicitSpecs && !hasExplicitTool) {
     if (process.env.ACT_TOOL_CALLING !== "false") {
-      const suggested = await suggestToolSpecs({ text, system });
+      const suggested = await suggestToolSpecs({ text, system, userId });
       specs = suggested.specs;
       resolvedExplanation = suggested.explanation;
     }
@@ -468,23 +678,41 @@ async function startTask({
   });
   if (!tenantId) tenantId = await tenantOf(task);
   task.tenant_id = tenantId;
-  runTask(task, specs, { text, explanation: resolvedExplanation }).catch((err) => {
-    console.error("task run failed", err.message);
-  });
+  if (dshAct) {
+    runDshTask(task, {
+      text,
+      system,
+      attachmentContext,
+      userMessageId,
+      toolsEnabled:
+        toolsEnabled === undefined
+          ? process.env.ACT_TOOL_CALLING !== "false"
+          : toolsEnabled !== false,
+    }).catch((err) => {
+      console.error("dsh task run failed", err.message);
+    });
+  } else {
+    runTask(task, specs, { text, explanation: resolvedExplanation }).catch((err) => {
+      console.error("task run failed", err.message);
+    });
+  }
   return { task, specs };
 }
 
 async function startFromRest({ userId, tenantId, conversationId, text, mode, tool }) {
   let specs = detectTools(text, tool);
   let explanation = "";
-  if (!specs.length && (!tool || !tool.name) && String(text || "").trim()) {
+  const hasExplicitTool = Boolean(tool && tool.name);
+  const modeAct = (mode || "act") !== "ask";
+  const useDsh = dshEngine.isEnabled() && modeAct && !specs.length && !hasExplicitTool;
+  if (!specs.length && !hasExplicitTool && !useDsh && String(text || "").trim()) {
     if (process.env.ACT_TOOL_CALLING !== "false") {
-      const suggested = await suggestToolSpecs({ text });
+      const suggested = await suggestToolSpecs({ text, userId });
       specs = suggested.specs;
       explanation = suggested.explanation;
     }
   }
-  if (!specs.length) {
+  if (!specs.length && !useDsh) {
     const task = await createTask({ userId, conversationId, text, mode, specs });
     task.tenant_id = tenantId;
     await completeTask(task, "completed", explanation || "No tools were requested.", {
@@ -501,6 +729,7 @@ async function startFromRest({ userId, tenantId, conversationId, text, mode, too
     tool,
     specs,
     explanation,
+    useDsh,
   });
   return task;
 }
@@ -552,6 +781,8 @@ async function cancelTask(userId, taskId) {
   if (TERMINAL.has(task.status)) return { ok: false, reason: "already_finished" };
 
   cancelledTasks.add(taskId);
+  const controller = taskControllers.get(taskId);
+  if (controller) controller.abort();
   for (const [id, entry] of approvals) {
     if (entry.taskId !== taskId) continue;
     approvals.delete(id);

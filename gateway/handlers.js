@@ -20,6 +20,7 @@ const analyserRunner = require("../services/analyserRunner");
 const policyEngine = require("../services/policyEngine");
 const attachmentText = require("../services/attachmentText");
 const dshEngine = require("../services/dshEngine");
+const { recordUsagePart } = require("../services/usageTracker");
 const { streamChatParts, completeChat } = require("./ollama");
 const { MAX_ATTACHMENT_BYTES } = require("../utils/limits");
 
@@ -354,6 +355,10 @@ async function runChat(ctx, { conversationId, messageId, userMessageId, text, ts
     }
 
     for await (const part of parts) {
+      if (part.type === "usage") {
+        await recordUsagePart(ctx.userId, part);
+        continue;
+      }
       if (part.type === "tool_call") continue;
       if (part.type === "thinking") {
         if (answerStarted || !part.text) continue;
@@ -473,15 +478,21 @@ async function handleUserMessage(ctx, envelope) {
     }
     let specs = taskRunner.detectTools(text, tool);
     let explanation = "";
-    if (!specs.length && process.env.ACT_TOOL_CALLING !== "false") {
+    const hasExplicitTool = Boolean(tool && tool.name);
+    const useDsh = !specs.length && !hasExplicitTool && dshEngine.isEnabled();
+    if (!specs.length && !useDsh && process.env.ACT_TOOL_CALLING !== "false") {
       const promptText = attachmentContext?.promptSection
         ? `${text}\n\n${attachmentContext.promptSection}`
         : text;
-      const suggested = await taskRunner.suggestToolSpecs({ text: promptText, system });
+      const suggested = await taskRunner.suggestToolSpecs({
+        text: promptText,
+        system,
+        userId: ctx.userId,
+      });
       specs = suggested.specs;
       explanation = suggested.explanation;
     }
-    if (!specs.length) {
+    if (!specs.length && !useDsh) {
       explanation =
         (attachmentContext?.noticePrefix || "") +
         (explanation ||
@@ -497,6 +508,9 @@ async function handleUserMessage(ctx, envelope) {
       specs,
       explanation,
       system,
+      useDsh,
+      attachmentContext,
+      userMessageId,
     });
     await ack(ctx, envelope.id, "accepted");
     return;
@@ -708,15 +722,27 @@ async function handleTaskRequest(ctx, envelope) {
   let specs = taskRunner.detectTools(text, tool);
   let explanation = "";
   const taskMode = mode || "act";
-  if (!specs.length && taskMode !== "ask" && process.env.ACT_TOOL_CALLING !== "false") {
+  const hasExplicitTool = Boolean(tool && tool.name);
+  const useDsh =
+    !specs.length && !hasExplicitTool && taskMode !== "ask" && dshEngine.isEnabled();
+  if (
+    !specs.length &&
+    !useDsh &&
+    taskMode !== "ask" &&
+    process.env.ACT_TOOL_CALLING !== "false"
+  ) {
     const promptText = attachmentContext?.promptSection
       ? `${text}\n\n${attachmentContext.promptSection}`
       : text;
-    const suggested = await taskRunner.suggestToolSpecs({ text: promptText, system });
+    const suggested = await taskRunner.suggestToolSpecs({
+      text: promptText,
+      system,
+      userId: ctx.userId,
+    });
     specs = suggested.specs;
     explanation = suggested.explanation;
   }
-  if (!specs.length) {
+  if (!specs.length && !useDsh) {
     explanation =
       (attachmentContext?.noticePrefix || "") +
       (explanation ||
@@ -734,6 +760,9 @@ async function handleTaskRequest(ctx, envelope) {
     specs,
     explanation,
     system,
+    useDsh,
+    attachmentContext,
+    userMessageId,
   });
   await ack(ctx, envelope.id, "accepted");
   await sendFrame(ctx, "task.accepted", { taskId: task.id, status: task.status });
@@ -1231,6 +1260,10 @@ async function runGroupChat(ctx, group, messageId, text, { system, attachmentCon
       });
     }
     for await (const part of parts) {
+      if (part.type === "usage") {
+        await recordUsagePart(ctx.userId, part);
+        continue;
+      }
       if (part.type === "thinking" || part.type === "tool_call") continue;
       if (part.type === "notice") {
         if (!part.text) continue;

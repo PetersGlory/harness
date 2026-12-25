@@ -140,6 +140,30 @@ async function ollamaFetch(body, signal) {
   return response;
 }
 
+function countValue(value) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return null;
+  return Math.floor(value);
+}
+
+function usagePartFromFrame(frame) {
+  if (!frame || typeof frame !== "object") return null;
+  const input = countValue(
+    frame.prompt_eval_count ?? frame.prompt_tokens ?? frame.usage?.prompt_tokens
+  );
+  const output = countValue(
+    frame.eval_count ?? frame.completion_tokens ?? frame.usage?.completion_tokens
+  );
+  if (input === null || output === null) return null;
+  return {
+    type: "usage",
+    input,
+    output,
+    inputTokens: input,
+    outputTokens: output,
+    usage: { inputTokens: input, outputTokens: output },
+  };
+}
+
 function frameParts(frame, parser, think) {
   const parts = [];
   const thinking = frame?.message?.thinking;
@@ -173,6 +197,7 @@ async function* streamChatParts({ message, system, messages, signal, think = fal
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let finalUsage = null;
 
   while (true) {
     const { done, value } = await reader.read();
@@ -192,9 +217,12 @@ async function* streamChatParts({ message, system, messages, signal, think = fal
         continue;
       }
       if (frame.error) throw new Error(`Ollama error: ${String(frame.error).slice(0, 300)}`);
+      const usage = usagePartFromFrame(frame);
+      if (usage) finalUsage = usage;
       for (const part of frameParts(frame, parser, think)) yield part;
       if (frame.done) {
         for (const part of parser.end()) yield part;
+        if (finalUsage) yield finalUsage;
         return;
       }
     }
@@ -205,12 +233,15 @@ async function* streamChatParts({ message, system, messages, signal, think = fal
     try {
       const frame = JSON.parse(tail);
       if (frame.error) throw new Error(`Ollama error: ${String(frame.error).slice(0, 300)}`);
+      const usage = usagePartFromFrame(frame);
+      if (usage) finalUsage = usage;
       for (const part of frameParts(frame, parser, think)) yield part;
     } catch (err) {
       if (String(err.message || "").startsWith("Ollama error:")) throw err;
     }
   }
   for (const part of parser.end()) yield part;
+  if (finalUsage) yield finalUsage;
 }
 
 async function* streamChat(options) {
@@ -232,8 +263,10 @@ async function completeChat({ message, system, messages, signal, think = false, 
   );
   const rawText = await response.text();
   let data;
+  let usage = null;
   try {
     data = JSON.parse(rawText);
+    usage = usagePartFromFrame(data);
   } catch {
     const contentParts = [];
     const thinkingParts = [];
@@ -250,6 +283,8 @@ async function completeChat({ message, system, messages, signal, think = false, 
       if (frame?.error) {
         throw new Error(`Ollama error: ${String(frame.error).slice(0, 300)}`);
       }
+      const frameUsage = usagePartFromFrame(frame);
+      if (frameUsage) usage = frameUsage;
       const frameContent = frame?.message?.content;
       if (typeof frameContent === "string" && frameContent) contentParts.push(frameContent);
       const frameThinking = frame?.message?.thinking;
@@ -294,6 +329,7 @@ async function completeChat({ message, system, messages, signal, think = false, 
     thinking: thinkingParts.join(""),
     toolCalls: Array.isArray(data?.message?.tool_calls) ? data.message.tool_calls : [],
     raw: data,
+    usage,
   };
 }
 
