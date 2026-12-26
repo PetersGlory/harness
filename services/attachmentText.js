@@ -310,7 +310,10 @@ async function extractAttachmentText({ name, mime, buffer }) {
 function defaultPromptBudget() {
   const configured = Number(process.env.ATTACHMENT_PROMPT_MAX_CHARS);
   if (Number.isFinite(configured) && configured > 0) return Math.floor(configured);
-  const numCtx = Number(process.env.OLLAMA_NUM_CTX) || 4096;
+  const contextValue = process.env.DSH_ENABLED === "true"
+    ? process.env.ASSISTANT_DSH_CONTEXT_WINDOW || process.env.OLLAMA_NUM_CTX
+    : process.env.OLLAMA_NUM_CTX;
+  const numCtx = Number(contextValue) || 4096;
   return Math.max(2000, Math.floor(numCtx * 2));
 }
 

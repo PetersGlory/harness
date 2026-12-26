@@ -227,11 +227,18 @@ test("DeepSeek Harness engine routes Ask and group chat, history, thinking, erro
       harnessFactory: factory,
     });
     dshEngine.setDefaultEngineForTests(engine);
+    const originalPreflight = engine.preflight;
+    let preflightCalls = 0;
+    engine.preflight = (...args) => {
+      preflightCalls += 1;
+      return originalPreflight(...args);
+    };
     process.env.DSH_ENABLED = "true";
 
     const { start } = require("../server");
     const started = await start(0);
     httpServer = started.httpServer;
+    assert.equal(preflightCalls, 1);
     const port = httpServer.address().port;
     const base = `http://127.0.0.1:${port}`;
     const wsUrl = `ws://127.0.0.1:${port}/desktop`;
@@ -253,7 +260,7 @@ test("DeepSeek Harness engine routes Ask and group chat, history, thinking, erro
     await client.opened;
 
     const attachmentRef = `dsh-att-${Date.now()}`;
-    const attachmentBytes = Buffer.from("A".repeat(20000));
+    const attachmentBytes = Buffer.from("A".repeat(30000));
     let mark = client.frames.length;
     let requestId = client.send("attachment.upload", {
       ref: attachmentRef,
@@ -283,7 +290,7 @@ test("DeepSeek Harness engine routes Ask and group chat, history, thinking, erro
     const noticeIndex = firstTurn.findIndex(
       (frame) =>
         frame.type === "agent.message.delta" &&
-        frame.payload.text.includes("Attachment text was truncated to fit the model context window.")
+        frame.payload.text.includes('Text from "big.txt" was truncated to fit the model context window.')
     );
     const thinkingIndex = firstTurn.findIndex((frame) => frame.type === "agent.thinking.delta");
     const answerIndex = firstTurn.findIndex(
@@ -313,7 +320,7 @@ test("DeepSeek Harness engine routes Ask and group chat, history, thinking, erro
     assert.equal(firstAssistants.length, 1);
     assert.ok(
       firstAssistants[0].text.includes(
-        "Note: Attachment text was truncated to fit the model context window."
+        'Note: Text from "big.txt" was truncated to fit the model context window.'
       )
     );
     assert.ok(firstAssistants[0].text.endsWith("dsh answer one"));

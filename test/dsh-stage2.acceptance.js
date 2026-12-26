@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const fsp = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
+const { WebSocket } = require("ws");
 
 require("dotenv").config();
 process.env.ROUTINE_POLL_MS = process.env.ROUTINE_POLL_MS || "3600000";
@@ -23,6 +24,66 @@ const analyserRunner = require("../services/analyserRunner");
 const dshEngine = require("../services/dshEngine");
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function openClient(wsUrl) {
+  const ws = new WebSocket(wsUrl);
+  const frames = [];
+  const waiters = [];
+  const opened = new Promise((resolve, reject) => {
+    ws.once("open", resolve);
+    ws.once("error", reject);
+  });
+  const closed = new Promise((resolve) => ws.once("close", resolve));
+  ws.on("message", (raw) => {
+    let frame;
+    try {
+      frame = JSON.parse(raw.toString());
+    } catch {
+      return;
+    }
+    frames.push(frame);
+    for (let index = waiters.length - 1; index >= 0; index -= 1) {
+      const waiter = waiters[index];
+      if (!waiter.predicate(frame)) continue;
+      waiters.splice(index, 1);
+      waiter.resolve(frame);
+    }
+  });
+  function waitFor(predicate, timeout = 10000) {
+    const existing = frames.find(predicate);
+    if (existing) return Promise.resolve(existing);
+    return new Promise((resolve, reject) => {
+      const waiter = { predicate, resolve };
+      const timer = setTimeout(() => {
+        const index = waiters.indexOf(waiter);
+        if (index >= 0) waiters.splice(index, 1);
+        reject(new Error("timed out waiting for websocket frame"));
+      }, timeout);
+      waiter.resolve = (frame) => {
+        clearTimeout(timer);
+        resolve(frame);
+      };
+      waiters.push(waiter);
+    });
+  }
+  function send(type, payload) {
+    const id = uuid();
+    ws.send(
+      JSON.stringify({
+        v: "1",
+        channel: "desktop",
+        id,
+        seq: 0,
+        ts: Date.now(),
+        type,
+        payload,
+        signature: "",
+      })
+    );
+    return id;
+  }
+  return { ws, frames, opened, closed, waitFor, send };
+}
 
 function committed(text, usage, reasoning) {
   const content = [];
@@ -73,6 +134,7 @@ test("DSH Stage 2 Act tools, routine thinking, usage accounting, and /api/chat r
   let tempRoot = null;
   let engine = null;
   let httpServer = null;
+  let wsClient = null;
 
   try {
     tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "harness-dsh-stage2-"));
@@ -128,6 +190,22 @@ test("DSH Stage 2 Act tools, routine thinking, usage accounting, and /api/chat r
                   { inputTokens: 6, outputTokens: 2, cacheReadTokens: 1 },
                   "act hidden reasoning"
                 );
+              }
+              if (prompt.includes("Current user message:\nws act bridge test")) {
+                const res = await fetch(`${options.env.DSH_BRIDGE_URL}/tools/call`, {
+                  method: "POST",
+                  headers: {
+                    "Content-Type": "application/json",
+                    Authorization: `Bearer ${options.env.DSH_BRIDGE_TOKEN}`,
+                  },
+                  body: JSON.stringify({
+                    name: "system_info",
+                    args: {},
+                    callId: "stage2-ws-call-1",
+                  }),
+                });
+                record.wsToolResponse = await res.json();
+                return committed("WS Act complete", { inputTokens: 2, outputTokens: 1 });
               }
               if (prompt.includes("Current user message:\nact failure test")) {
                 throw new Error("secret stage2 act failure detail");
@@ -364,7 +442,129 @@ test("DSH Stage 2 Act tools, routine thinking, usage accounting, and /api/chat r
     const afterChat = await usageModel.totals(memberId);
     assert.equal(afterChat.tokens.input - beforeChat.tokens.input, 4);
     assert.equal(afterChat.tokens.output - beforeChat.tokens.output, 2);
+
+    wsClient = openClient(
+      `ws://127.0.0.1:${httpServer.address().port}/desktop?token=${encodeURIComponent(loginJson.accessToken)}`
+    );
+    await wsClient.opened;
+    await wsClient.waitFor((frame) => frame.type === "settings.updated");
+
+    const beforeWsAct = await usageModel.totals(memberId);
+    const wsActMark = wsClient.frames.length;
+    const taskRequestId = wsClient.send("task.request", {
+      text: "ws act bridge test",
+      mode: "act",
+    });
+    const taskAck = await wsClient.waitFor(
+      (frame) => frame.type === "ack" && frame.payload.refId === taskRequestId
+    );
+    assert.equal(taskAck.payload.status, "accepted");
+    const taskAccepted = await wsClient.waitFor((frame) => frame.type === "task.accepted");
+    const wsTaskDone = await wsClient.waitFor(
+      (frame) =>
+        frame.type === "task.status" &&
+        frame.payload.taskId === taskAccepted.payload.taskId &&
+        frame.payload.status === "completed"
+    );
+    assert.equal(wsTaskDone.payload.detail, "WS Act complete");
+    await wsClient.waitFor(
+      (frame) =>
+        frame.type === "agent.message.done" && wsClient.frames.indexOf(frame) >= wsActMark
+    );
+    const wsToolStarted = wsClient.frames.find(
+      (frame) =>
+        frame.type === "tool.call" &&
+        frame.payload.taskId === taskAccepted.payload.taskId &&
+        frame.payload.phase === "started"
+    );
+    const wsToolFinished = wsClient.frames.find(
+      (frame) =>
+        frame.type === "tool.call" &&
+        frame.payload.taskId === taskAccepted.payload.taskId &&
+        frame.payload.phase === "finished"
+    );
+    assert.equal(wsToolStarted.payload.tool, "system.info");
+    assert.equal(wsToolFinished.payload.result.status, "ok");
+    const wsActRecord = seen.find((item) =>
+      item.prompts.some((prompt) => prompt.includes("ws act bridge test"))
+    );
+    assert.equal(wsActRecord.wsToolResponse.ok, true);
+    const afterWsAct = await usageModel.totals(memberId);
+    assert.equal(afterWsAct.tokens.input - beforeWsAct.tokens.input, 2);
+    assert.equal(afterWsAct.tokens.output - beforeWsAct.tokens.output, 1);
+
+    const beforeWsRoutine = await usageModel.totals(memberId);
+    const routineRequestId = wsClient.send("routine.run_now", { routineId });
+    const routineAck = await wsClient.waitFor(
+      (frame) => frame.type === "ack" && frame.payload.refId === routineRequestId
+    );
+    assert.equal(routineAck.payload.status, "accepted");
+    const routineConversationId = refreshedRoutine.conversation_id;
+    const routineThinking = await wsClient.waitFor(
+      (frame) =>
+        frame.type === "agent.thinking.delta" &&
+        frame.payload.conversationId === routineConversationId &&
+        frame.payload.text === "secret routine thinking"
+    );
+    assert.ok(routineThinking);
+    const routineDelta = await wsClient.waitFor(
+      (frame) =>
+        frame.type === "agent.message.delta" &&
+        frame.payload.conversationId === routineConversationId &&
+        frame.payload.text === "Routine complete"
+    );
+    assert.ok(routineDelta);
+    await wsClient.waitFor(
+      (frame) =>
+        frame.type === "agent.message.done" &&
+        frame.payload.conversationId === routineConversationId
+    );
+    await wsClient.waitFor(
+      (frame) =>
+        frame.type === "routine.state" &&
+        frame.payload.routines.some((routineRow) => routineRow.id === routineId)
+    );
+    const afterWsRoutine = await usageModel.totals(memberId);
+    assert.equal(afterWsRoutine.tokens.input - beforeWsRoutine.tokens.input, 3);
+    assert.equal(afterWsRoutine.tokens.output - beforeWsRoutine.tokens.output, 1);
+
+    const beforeWsAnalyser = await usageModel.totals(memberId);
+    const wsAnalyserCreate = await fetch(`${base}/v1/analyser/runs`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${loginJson.accessToken}`,
+        "Idempotency-Key": uuid(),
+      },
+      body: JSON.stringify({
+        title: "WS analyser",
+        documentIds: ["d1"],
+        columns: [{ id: "c1", label: "Out", format: "text" }],
+      }),
+    });
+    assert.equal(wsAnalyserCreate.status, 202);
+    const wsAnalyserRun = await wsAnalyserCreate.json();
+    const wsAnalyserDone = await wsClient.waitFor(
+      (frame) =>
+        frame.type === "analyser.run.done" && frame.payload.runId === wsAnalyserRun.runId
+    );
+    assert.equal(wsAnalyserDone.payload.rows[0].cells.c1, "analysed");
+    const afterWsAnalyser = await usageModel.totals(memberId);
+    assert.equal(afterWsAnalyser.tokens.input - beforeWsAnalyser.tokens.input, 5);
+    assert.equal(afterWsAnalyser.tokens.output - beforeWsAnalyser.tokens.output, 3);
+    const wsThinkingEvents = await query(
+      "SELECT id FROM gateway_events WHERE user_id = ? AND type = ? LIMIT 1",
+      [memberId, "agent.thinking.delta"]
+    );
+    assert.equal(wsThinkingEvents.length, 0);
   } finally {
+    if (wsClient) {
+      try {
+        wsClient.ws.close();
+      } catch {
+      }
+      await Promise.race([wsClient.closed, delay(1000)]);
+    }
     if (httpServer) {
       const closed = new Promise((resolve) => httpServer.close(resolve));
       httpServer.closeAllConnections?.();

@@ -326,18 +326,22 @@ Sensitive routes are marked **step-up** and may return `403 step_up_required`.
 | Method | Path | Response |
 |---|---|---|
 | GET | `/tenants` | array of `{ id, name, status, createdAt }` |
-| GET | `/tenants/:tenantId/integration/dsh` | `{ tenantId, provider: "dsh", enabled, configured, status, node, dsh, model, contextWindow, maxTokens, processCount, maxProcesses, queued, maxQueue, lastError }` |
+| GET | `/tenants/:tenantId/integration/dsh` | `{ tenantId, provider: "dsh", enabled, configured, status, node, dsh, model, contextWindow, maxTokens, headroomTokens, spillMaxInlineTokens, processCount, maxProcesses, queued, maxQueue, preflight, lastError }` |
 
 `GET /tenants` returns all tenants for owners, otherwise only the caller's tenant.
 
 `integration/dsh` reports live engine state. Unknown tenants return
 `{ tenantId, provider: "dsh", configured: false, status: "tenant_not_found" }`.
 Otherwise `status` is `disabled` (`DSH_ENABLED=false`), `invalid_config`,
-`node_unsupported` (Node.js must be `24.22.3+` or `26.13.1+`), `error` (last
-tenant runtime error is in `lastError`), or `ready`. `configured` is true only
-when enabled, valid, and the runtime Node version is supported. `dsh` is the
-installed SDK version or `null`, counts are scoped to the tenant, and
-`lastError` is `{ code, message, retryable, at } | null`.
+`node_unsupported` (Node.js must be `24.22.3+` or `26.13.1+`), `error` (a
+tenant runtime error or startup preflight failure is in `lastError`), or
+`ready`. `configured` remains true when enabled, valid, and the runtime Node
+version is supported even if startup preflight failed. `dsh` is the installed
+SDK version or `null`; counts are scoped to the tenant. `preflight` is `null`
+before it runs, `{ ok: true, at }` after success, or
+`{ ok: false, error: { code, message, retryable, at } }`; `lastError` has the
+same `{ code, message, retryable, at } | null` shape. `lastError` prefers the
+tenant runtime error, then the configuration error, then the preflight error.
 
 ### 4.2 Users
 
@@ -1010,22 +1014,46 @@ uses the same automatic tool suggestion and explanation fallback.
 
 When `DSH_ENABLED=true`, one-to-one Ask, group chat, natural-language Act/task
 flows, routine runs, the document analyser, and authenticated `/api/chat` use
-the DeepSeek Harness SDK and its Ollama OpenAI-compatible provider. Explicit
+the DeepSeek Harness SDK and its Ollama OpenAI-compatible provider. The
+integration uses the `sdk-minimal` profile and supplies a generated Cordis
+patch in each isolated runtime home, disables DeepSeek cloud/auth/telemetry and
+dangerous optional tools, and runs a one-token startup preflight. Explicit
 tool requests and mode `ask` tasks remain legacy. With `DSH_ENABLED=false`,
 direct behavior is unchanged. DSH failures are sanitized and never fall back to
-direct Ollama; routines/analyser/`/api/chat` do not stream to clients.
+Ollama direct or a DeepSeek cloud provider; routines/analyser/`/api/chat` do
+not stream to clients.
 
 - Node.js `24.22.3+` or `26.13.1+` is required. Unsupported Node reports
   `node_unsupported` in admin status and DSH turns fail with
   `dsh_node_unsupported`.
+- Server startup runs one DSH preflight when enabled: a dedicated temporary
+  home/workspace, the same generated patch and guarded child environment, and
+  an SDK session capped to `maxTokens: 1` running `Reply with OK.`. The harness
+  and temp tree are always closed/removed. Failures are classified as
+  `dsh_provider_unreachable`, `dsh_model_not_found`,
+  `dsh_model_switch_compaction_failed`, `dsh_context_overflow`, or fallback
+  `dsh_start_failed`/`dsh_timeout` and surfaced in `integration/dsh` status
+  without stopping HTTP startup.
 - Each runtime key is
   `tenantId:userId:think|plain:<capability>:tools|notools`; reasoning effort,
   capability, and tool enablement are fixed per runtime. Runtime homes and
-  workspaces are isolated under `DSH_HOME_ROOT`. The child receives an
-  allowlisted environment (including `DSH_OLLAMA_API_KEY=ollama-local`,
-  `OLLAMA_OPENAI_URL`, `DSH_MODEL`, `OLLAMA_NUM_CTX`, `DSH_SYSTEM_PROMPT`, and
-  per-runtime loopback bridge `DSH_BRIDGE_URL`/`DSH_BRIDGE_TOKEN`/plugin/tools
-  flags); it never inherits other server secrets or `NODE_OPTIONS`.
+  workspaces are isolated under `DSH_HOME_ROOT`. Each runtime writes a
+  per-home `assistant.patch.yml` passed through SDK `options.patches`; it
+  inserts/updates the local `ollama` provider (`OLLAMA_API_KEY`, configured
+  endpoint/model/context/output limits, zero provider retries),
+  `agent-default-model`, enabled compaction with configured
+  `headroomTokens`, a `read-only` sandbox policy for the runtime workspace,
+  local spill storage/policy (`maxInlineTokens` derived below the window),
+  and optional bridge row. It disables DeepSeek auth/LLM/cloud-account and
+  telemetry/title/web/shell/subagent/agent-team/workflow rows defensively;
+  generated patch files contain no secrets.
+- The child receives an allowlisted environment plus
+  `OLLAMA_API_KEY=ollama-local`, an unreachable loopback
+  `DSH_TELEMETRY_OTLP_URL=http://127.0.0.1:1/v1/logs`,
+  `DSH_PERMISSION_MODE=read-only`, `DSH_SYSTEM_PROMPT`, and per-runtime
+  loopback bridge `DSH_BRIDGE_URL`/`DSH_BRIDGE_TOKEN`/plugin/tools flags when
+  the bridge is mounted; it never inherits other server secrets, parent
+  `OLLAMA_API_KEY`, legacy model/context variables, or `NODE_OPTIONS`.
 - Act tools use an isolated Cordis bridge plugin plus a loopback
   `127.0.0.1:0` bridge authenticated with a per-runtime constant-time Bearer
   token. The plugin registers `system_info`, `file_read`, `file_write`, and
@@ -1042,10 +1070,12 @@ direct Ollama; routines/analyser/`/api/chat` do not stream to clients.
 - Conversation/group history is loaded oldest-first and limited to recent
   messages (up to 500). The current user row and assistant placeholder are
   excluded. `buildPrompt` enforces the context budget
-  `(OLLAMA_NUM_CTX - 4096 - DSH_MAX_TOKENS - 256) * 3` characters (minimum
-  1024), keeps the newest history, and shares remaining space between history
-  and attachment text. Truncated/omitted system, message, history, or
-  attachment content produces persisted notices.
+  `(ASSISTANT_DSH_CONTEXT_WINDOW - ASSISTANT_DSH_HEADROOM_TOKENS -
+  ASSISTANT_DSH_MAX_TOKENS - 256) * 3` characters (minimum 1024; legacy
+  `OLLAMA_NUM_CTX`/`DSH_MAX_TOKENS` fall back when the new names are unset),
+  keeps the newest history, and shares remaining space between history and
+  attachment text. Truncated/omitted system, message, history, or attachment
+  content produces persisted notices.
 - Effective policy controls reasoning (`document.thinking === true` selects
   `medium`; otherwise `off`; missing/failed lookup fails closed). Ask/group and
   routines stream live `text-delta`/`reasoning-delta` frames with per-attempt
@@ -1103,8 +1133,12 @@ broadcast as `error` before `group.message.done`):
 |---|---|---|
 | `dsh_invalid_config` | no | Invalid DSH/Ollama configuration or engine called while disabled |
 | `dsh_node_unsupported` | no | Node.js is not `24.22.3+` or `26.13.1+` |
-| `dsh_start_failed` | yes | DSH runtime failed to initialize |
-| `dsh_timeout` | yes | DSH turn exceeded `DSH_TURN_TIMEOUT_MS` |
+| `dsh_start_failed` | yes | DSH runtime failed to initialize or startup preflight failed without a more specific classification |
+| `dsh_provider_unreachable` | yes | Startup preflight could not reach the local Ollama/OpenAI endpoint |
+| `dsh_model_not_found` | no | Startup preflight reported that the configured local model is missing/unknown |
+| `dsh_model_switch_compaction_failed` | no | Startup preflight hit `MODEL_SWITCH_COMPACTION_FAILED` (compaction headroom too large) |
+| `dsh_context_overflow` | no | Startup preflight hit a context-window overflow |
+| `dsh_timeout` | yes | DSH turn or startup preflight timed out |
 | `dsh_busy` | yes | Tenant runtime and queue are full (`DSH_MAX_PROCESSES`/`DSH_MAX_QUEUE`) |
 | `dsh_runtime_failed` | varies | DSH runtime/request failed; retryable reflects transport vs terminal failure |
 
@@ -1153,8 +1187,11 @@ Not implemented yet:
   session revocation after the token was issued.
 - Attachment blob cleanup/retention after conversation deletion (metadata is
   removed; staged blobs for unlinked uploads are kept).
-- DeepSeek Harness live validation against a real Ollama/DSH runtime requires
-  Node.js `24.22.3+` or `26.13.1+`; CI/unit coverage uses the fake harness.
+- DeepSeek Harness live validation against a real Ollama/DSH runtime (including
+  startup preflight and provider/model error classification) requires Node.js
+  `24.22.3+` or `26.13.1+` and a reachable local Ollama model; CI/unit coverage
+  uses the fake harness and validates generated patch configs against the
+  installed plugin schemas.
 - Structured logging/request IDs (HTTP server shutdown and DSH runtime
   shutdown on server close/`SIGINT`/`SIGTERM` are implemented).
 - Chat `/api/chat` timeout and streaming.
@@ -1232,12 +1269,14 @@ Only variable names and defaults are listed here; never commit real secrets.
 | `CHAT_REQUIRE_AUTH` | `false` | Require Bearer on `/api/chat` |
 | `OLLAMA_API_URL` | `http://localhost:11434/api/chat` | LLM endpoint |
 | `OLLAMA_MODEL` | `qwen3:8b` | LLM model |
-| `OLLAMA_NUM_CTX` | `4096` (direct Ollama); `8192` minimum when DSH is enabled (`.env` uses `8192`) | Context size hint (direct Ollama and attachment prompt budget); DSH requires an integer `>=8192` |
+| `OLLAMA_NUM_CTX` | `4096` (direct Ollama); legacy DSH context fallback when `ASSISTANT_DSH_CONTEXT_WINDOW` is unset | Context size hint (direct Ollama and attachment prompt budget when DSH is disabled); DSH requires an integer `>=8192` |
 | `OLLAMA_THINK` | `false` | Request/stream direct Ollama reasoning via transient `agent.thinking.delta` (DSH uses effective policy instead) |
 | `DSH_ENABLED` | `false` | Route Ask/group chat, natural-language Act/tasks, routines, analyser, and authenticated `/api/chat` through DeepSeek Harness |
 | `OLLAMA_OPENAI_URL` | `http://127.0.0.1:11434/v1` | Ollama OpenAI-compatible base URL for DSH (http/https, no credentials) |
-| `DSH_MODEL` | `OLLAMA_MODEL`, else `qwen3:8b` | DSH model name |
-| `DSH_MAX_TOKENS` | `min(512, max(128, floor(OLLAMA_NUM_CTX/8)))` | DSH max output tokens; must be below `OLLAMA_NUM_CTX` |
+| `ASSISTANT_DSH_MODEL` | legacy `DSH_MODEL`, then `OLLAMA_MODEL`, else `qwen3:4b` | DSH model name; written into the generated provider patch |
+| `ASSISTANT_DSH_CONTEXT_WINDOW` | `8192` (legacy fallback `OLLAMA_NUM_CTX`) | DSH model context window and prompt budget; integer `>=8192` |
+| `ASSISTANT_DSH_MAX_TOKENS` | `min(512, max(128, floor(contextWindow/8)))` (legacy fallback `DSH_MAX_TOKENS`) | DSH model/request max output tokens; positive integer below the context window |
+| `ASSISTANT_DSH_HEADROOM_TOKENS` | `min(4096, max(256, floor(contextWindow/8)))` (`1024` at the default `8192` window) | Compaction pressure headroom for `compaction-basic`; non-negative integer |
 | `DSH_IDLE_MS` | `600000` | Idle runtime close delay |
 | `DSH_MAX_PROCESSES` | `2` | Max DSH runtimes per tenant |
 | `DSH_TURN_TIMEOUT_MS` | `240000` | Max DSH turn duration before timeout/discard |
@@ -1252,7 +1291,7 @@ Only variable names and defaults are listed here; never commit real secrets.
 | `GROUP_MAX_MEMBERS` | `100` | Maximum members (including host) per group |
 | `ATTACHMENT_STAGE_TTL_MS` | `3600000` | Unattached staged attachment retention before cleanup |
 | `ATTACHMENT_CLEANUP_INTERVAL_MS` | `300000` | Background staged-attachment cleanup interval |
-| `ATTACHMENT_PROMPT_MAX_CHARS` | derived from `OLLAMA_NUM_CTX` (`max(2000, numCtx*2)`) | Max extracted attachment characters in one prompt |
+| `ATTACHMENT_PROMPT_MAX_CHARS` | derived from `ASSISTANT_DSH_CONTEXT_WINDOW` when DSH is enabled, otherwise `OLLAMA_NUM_CTX` (`max(2000, numCtx*2)`) | Max extracted attachment characters in one prompt |
 | `ACT_TOOL_CALLING` | `true` (enabled unless `"false"`) | Natural-language Act tool selection |
 | `MEMORY_MAX_FILE_BYTES` | `5242880` | Memory file quota |
 | `MEMORY_MAX_TOTAL_BYTES` | `52428800` | Memory total quota |
@@ -1293,6 +1332,7 @@ Changelog:
 
 | Date | Change |
 |---|---|
+| 2026-12-26 | DeepSeek Harness deployment hardening: canonical `ASSISTANT_DSH_MODEL`/`ASSISTANT_DSH_CONTEXT_WINDOW`/`ASSISTANT_DSH_MAX_TOKENS`/`ASSISTANT_DSH_HEADROOM_TOKENS` with legacy fallbacks; per-runtime generated `assistant.patch.yml` under isolated `DSH_HOME` (local Ollama provider/default model, enabled compaction with headroom, read-only sandbox, spill storage/policy, defensive disables for DeepSeek cloud/telemetry/dangerous tools); guarded child env (`OLLAMA_API_KEY`, unreachable OTLP URL, read-only permission); startup one-token preflight with classified `dsh_provider_unreachable`/`dsh_model_not_found`/`dsh_model_switch_compaction_failed`/`dsh_context_overflow` errors, `preflight` status fields, and prompt/attachment budgets using the configured window |
 | 2026-12-10 | Initial contract: auth, admin read/write, agent tasks, WS tasks/approvals/tools, usage, audit |
 | 2026-12-13 | Document analyser: tenant-scoped memory documents with quotas/idempotency, structured runs (`/v1/analyser/runs`), `analyser.cancel` + `analyser.run.*` frames, `.xlsx` export |
 | 2026-12-24 | Settings defaults/validation/policy locks (`invalid:<field>`, `policy_locked`, `version_conflict` + state push); mode `instructions`/`enabled` with system prompt injection; attachment extraction/notices/truncation and upload validation order; natural-language Act tool suggestion with explanation fallback; missing memory docs `not_found`; unknown conversations accepted empty as `"New chat"`; paginated `session.resume`; transient non-persisted thinking and reasoning-tag parsing; unsupported `voice.*`/unknown `analyser.*` -> `not_implemented` without `error` frame |

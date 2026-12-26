@@ -4,6 +4,8 @@ const os = require("node:os");
 const path = require("node:path");
 require("dotenv").config();
 
+const { createDshEngine, buildChildEnv, buildRuntimePatch } = require("../services/dshEngine");
+
 const FIRST_PROMPT = process.env.DSH_SPIKE_PROMPT || "Reply with only the exact token DSH_SPIKE_OK and nothing else.";
 const FOLLOW_UP_PROMPT = process.env.DSH_SPIKE_FOLLOW_UP_PROMPT || "Repeat exactly the token from your previous reply, and nothing else.";
 const EXPECTED_TOKEN = "DSH_SPIKE_OK";
@@ -223,16 +225,17 @@ async function main() {
   let fake = null;
   const recorded = [];
   let baseURL = normalizeBaseUrl(process.env.OLLAMA_OPENAI_URL);
-  const model = process.env.DSH_MODEL || process.env.OLLAMA_MODEL || "qwen3:8b";
-  const contextWindow = Number(process.env.OLLAMA_NUM_CTX || 8192);
-  const maxTokens = Number(process.env.DSH_SPIKE_MAX_TOKENS || Math.min(512, Math.max(128, Math.floor(contextWindow / 8))));
-  if (!Number.isInteger(contextWindow) || contextWindow < 8192) throw new Error("OLLAMA_NUM_CTX must be an integer of at least 8192 for DSH; pi-ai reserves a 4096-token safety margin");
-  if (!Number.isInteger(maxTokens) || maxTokens < 1 || maxTokens >= contextWindow) throw new Error("DSH_SPIKE_MAX_TOKENS must be a positive integer below OLLAMA_NUM_CTX");
   if (useFake) {
-    fake = await startFakeOpenAi(model, recorded);
+    fake = await startFakeOpenAi(
+      process.env.ASSISTANT_DSH_MODEL || process.env.DSH_MODEL || process.env.OLLAMA_MODEL || "qwen3:4b",
+      recorded
+    );
     baseURL = fake.baseURL;
   } else {
-    await checkReachableModel(baseURL, model);
+    await checkReachableModel(
+      baseURL,
+      process.env.ASSISTANT_DSH_MODEL || process.env.DSH_MODEL || process.env.OLLAMA_MODEL || "qwen3:4b"
+    );
   }
 
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "harness-dsh-spike-"));
@@ -240,29 +243,59 @@ async function main() {
   const workspace = path.join(root, "workspace");
   await fs.mkdir(dshHome, { recursive: true });
   await fs.mkdir(workspace, { recursive: true });
+  const spikeEnv = {
+    ...process.env,
+    DSH_ENABLED: "true",
+    DSH_HOME_ROOT: root,
+    OLLAMA_OPENAI_URL: baseURL,
+    ASSISTANT_DSH_CONTEXT_WINDOW: String(
+      process.env.ASSISTANT_DSH_CONTEXT_WINDOW || process.env.OLLAMA_NUM_CTX || 8192
+    ),
+    ASSISTANT_DSH_MODEL:
+      process.env.ASSISTANT_DSH_MODEL ||
+      process.env.DSH_MODEL ||
+      process.env.OLLAMA_MODEL ||
+      "qwen3:4b",
+  };
+  if (process.env.ASSISTANT_DSH_MAX_TOKENS || process.env.DSH_SPIKE_MAX_TOKENS) {
+    spikeEnv.ASSISTANT_DSH_MAX_TOKENS = String(
+      process.env.ASSISTANT_DSH_MAX_TOKENS || process.env.DSH_SPIKE_MAX_TOKENS
+    );
+  }
+  if (process.env.DSH_SPIKE_SYSTEM_PROMPT) {
+    spikeEnv.DSH_SYSTEM_PROMPT = process.env.DSH_SPIKE_SYSTEM_PROMPT;
+  }
+  const spikeEngine = createDshEngine({ env: spikeEnv });
+  if (!spikeEngine.config.valid) {
+    if (fake) await new Promise((resolve) => fake.server.close(resolve));
+    await fs.rm(root, { recursive: true, force: true }).catch(() => {});
+    throw new Error(spikeEngine.config.errorMessage);
+  }
+  const config = spikeEngine.config;
+  const model = config.model;
+  const contextWindow = config.contextWindow;
+  const maxTokens = config.maxTokens;
 
   let harness = null;
   try {
-    const [{ DeepSeekHarness }, { scrubbedParentEnv }] = await Promise.all([
-      import("@deepseek-ai/dsh-sdk-client"),
-      import("@deepseek-ai/dsh-subprocess"),
-    ]);
-    const childEnv = {
-      ...scrubbedParentEnv(),
-      DSH_OLLAMA_API_KEY: "ollama-local",
-      OLLAMA_OPENAI_URL: baseURL,
-      DSH_MODEL: model,
-      OLLAMA_NUM_CTX: String(contextWindow),
-      DSH_SYSTEM_PROMPT: process.env.DSH_SPIKE_SYSTEM_PROMPT || "You are a helpful assistant. Follow the user's requested output format exactly and keep answers concise.",
-    };
-    delete childEnv.NODE_OPTIONS;
+    const { DeepSeekHarness } = await import("@deepseek-ai/dsh-sdk-client");
+    const patchPath = path.join(dshHome, "assistant.patch.yml");
+    await fs.writeFile(
+      patchPath,
+      `${JSON.stringify(
+        buildRuntimePatch(config, { dshHome, workspace, bridgePluginPath: null }),
+        null,
+        2
+      )}\n`,
+      { mode: 0o600 }
+    );
     harness = new DeepSeekHarness({
       profile: "sdk-minimal",
-      patches: [path.join(__dirname, "dsh-locked.patch.yml")],
+      patches: [patchPath],
       dshHome,
       cwd: workspace,
       processCwd: workspace,
-      env: childEnv,
+      env: buildChildEnv(config, null, false),
       provider: "ollama",
       model,
       maxTokens,
@@ -300,6 +333,7 @@ async function main() {
     }, null, 2));
   } finally {
     if (harness) await harness.close().catch(() => {});
+    await spikeEngine.shutdown().catch(() => {});
     if (fake) await new Promise((resolve) => fake.server.close(resolve));
     if (process.env.DSH_SPIKE_KEEP === "1") {
       console.error(`Kept spike files at ${root}`);

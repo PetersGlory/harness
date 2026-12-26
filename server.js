@@ -140,6 +140,11 @@ function start(port = process.env.PORT || 3000) {
     httpServer.listen(port, () => {
       routineScheduler.start();
       attachmentCleanup.start();
+      if (dshEngine.isEnabled()) {
+        dshEngine
+          .preflight()
+          .catch((err) => console.error("dsh preflight failed", err.message));
+      }
       resolve({ app, httpServer });
     });
   });

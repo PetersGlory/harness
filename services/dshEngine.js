@@ -5,11 +5,14 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const { createDshBridge } = require("./dshBridge");
 
-const DEFAULT_MODEL = "qwen3:8b";
+const DEFAULT_MODEL = "qwen3:4b";
 const DEFAULT_OPENAI_URL = "http://127.0.0.1:11434/v1";
 const DEFAULT_NUM_CTX = 8192;
 const DEFAULT_MAX_TOKENS_CAP = 512;
 const DEFAULT_MAX_TOKENS_FLOOR = 128;
+const DEFAULT_HEADROOM_CAP = 4096;
+const DEFAULT_HEADROOM_FLOOR = 256;
+const DEFAULT_SPILL_MAX_INLINE_TOKENS_CAP = 4096;
 const DEFAULT_IDLE_MS = 600000;
 const DEFAULT_MAX_PROCESSES = 2;
 const DEFAULT_TURN_TIMEOUT_MS = 240000;
@@ -17,9 +20,12 @@ const DEFAULT_MAX_QUEUE = 8;
 const DEFAULT_INITIALIZE_TIMEOUT_MS = 60000;
 const DEFAULT_SYSTEM_PROMPT =
   "You are a helpful assistant. Follow the instructions and user message in the prompt.";
-const PI_AI_SAFETY_TOKENS = 4096;
+const DSH_PROFILE = "sdk-minimal";
+const OLLAMA_API_KEY_PLACEHOLDER = "ollama-local";
+const UNREACHABLE_TELEMETRY_URL = "http://127.0.0.1:1/v1/logs";
 const PROMPT_WRAPPER_TOKENS = 256;
 const CHARS_PER_TOKEN = 3;
+const PREFLIGHT_PROMPT = "Reply with OK.";
 const HISTORY_HEADER = "Conversation history (oldest first):\n";
 const HISTORY_OMITTED_NOTICE =
   "Earlier conversation history was omitted to fit the model context window.";
@@ -53,7 +59,6 @@ const SAFE_CHILD_ENV_KEYS = [
   "LC_ALL",
   "TZ",
 ];
-const PATCH_PATH = path.join(__dirname, "..", "scripts", "dsh-locked.patch.yml");
 const BRIDGE_PLUGIN_PATH = path.join(__dirname, "..", "scripts", "dsh-bridge-plugin.mjs");
 const MAX_EVENT_QUEUE = 2048;
 
@@ -102,6 +107,24 @@ function parseInteger(value, fallback) {
   return Number.isInteger(parsed) ? parsed : Number.NaN;
 }
 
+function pickEnv(env, names) {
+  for (const name of names) {
+    const value = env[name];
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return undefined;
+}
+
+function computeSpillMaxInlineTokens(contextWindow, headroomTokens) {
+  const window = Number.isInteger(contextWindow) && contextWindow > 0
+    ? contextWindow
+    : DEFAULT_NUM_CTX;
+  const headroom = Number.isInteger(headroomTokens) && headroomTokens >= 0
+    ? headroomTokens
+    : DEFAULT_HEADROOM_FLOOR;
+  return Math.max(256, Math.min(DEFAULT_SPILL_MAX_INLINE_TOKENS_CAP, window - headroom - 256));
+}
+
 function expandHome(value) {
   const text = String(value);
   if (text === "~") return os.homedir();
@@ -125,17 +148,31 @@ function normalizeOpenAIUrl(value) {
 function readConfig(env = process.env, harnessFactory = null) {
   const errors = [];
   const enabled = env.DSH_ENABLED === "true";
-  const contextWindow = parseInteger(env.OLLAMA_NUM_CTX, DEFAULT_NUM_CTX);
+  const contextWindow = parseInteger(
+    pickEnv(env, ["ASSISTANT_DSH_CONTEXT_WINDOW", "OLLAMA_NUM_CTX"]),
+    DEFAULT_NUM_CTX
+  );
   if (!Number.isInteger(contextWindow) || contextWindow < 8192) {
-    errors.push("OLLAMA_NUM_CTX must be an integer of at least 8192 for DSH");
+    errors.push("ASSISTANT_DSH_CONTEXT_WINDOW must be an integer of at least 8192 for DSH");
   }
   const defaultMaxTokens = Number.isInteger(contextWindow) && contextWindow >= 8192
     ? Math.min(DEFAULT_MAX_TOKENS_CAP, Math.max(DEFAULT_MAX_TOKENS_FLOOR, Math.floor(contextWindow / 8)))
     : DEFAULT_MAX_TOKENS_CAP;
-  const maxTokens = parseInteger(env.DSH_MAX_TOKENS, defaultMaxTokens);
+  const maxTokens = parseInteger(
+    pickEnv(env, ["ASSISTANT_DSH_MAX_TOKENS", "DSH_MAX_TOKENS"]),
+    defaultMaxTokens
+  );
   if (!Number.isInteger(maxTokens) || maxTokens < 1 || (Number.isInteger(contextWindow) && maxTokens >= contextWindow)) {
-    errors.push("DSH_MAX_TOKENS must be a positive integer below OLLAMA_NUM_CTX");
+    errors.push("ASSISTANT_DSH_MAX_TOKENS must be a positive integer below ASSISTANT_DSH_CONTEXT_WINDOW");
   }
+  const defaultHeadroomTokens = Number.isInteger(contextWindow) && contextWindow >= 8192
+    ? Math.min(DEFAULT_HEADROOM_CAP, Math.max(DEFAULT_HEADROOM_FLOOR, Math.floor(contextWindow / 8)))
+    : 1024;
+  const headroomTokens = parseInteger(pickEnv(env, ["ASSISTANT_DSH_HEADROOM_TOKENS"]), defaultHeadroomTokens);
+  if (!Number.isInteger(headroomTokens) || headroomTokens < 0) {
+    errors.push("ASSISTANT_DSH_HEADROOM_TOKENS must be a non-negative integer");
+  }
+  const spillMaxInlineTokens = computeSpillMaxInlineTokens(contextWindow, headroomTokens);
   const idleMs = parseInteger(env.DSH_IDLE_MS, DEFAULT_IDLE_MS);
   if (!Number.isInteger(idleMs) || idleMs < 1) errors.push("DSH_IDLE_MS must be a positive integer");
   const maxProcesses = parseInteger(env.DSH_MAX_PROCESSES, DEFAULT_MAX_PROCESSES);
@@ -155,13 +192,9 @@ function readConfig(env = process.env, harnessFactory = null) {
     errors.push("DSH_INITIALIZE_TIMEOUT_MS must be a positive integer");
   }
 
-  const model = typeof env.DSH_MODEL === "string" && env.DSH_MODEL.trim()
-    ? env.DSH_MODEL.trim()
-    : typeof env.OLLAMA_MODEL === "string" && env.OLLAMA_MODEL.trim()
-      ? env.OLLAMA_MODEL.trim()
-      : DEFAULT_MODEL;
+  const model = pickEnv(env, ["ASSISTANT_DSH_MODEL", "DSH_MODEL", "OLLAMA_MODEL"]) || DEFAULT_MODEL;
   if (!model || model.length > 255 || /[\u0000-\u001f\u007f]/.test(model)) {
-    errors.push("DSH_MODEL is invalid");
+    errors.push("ASSISTANT_DSH_MODEL is invalid");
   }
 
   let openaiUrl = DEFAULT_OPENAI_URL;
@@ -173,7 +206,6 @@ function readConfig(env = process.env, harnessFactory = null) {
 
   const homeRoot = expandHome(env.DSH_HOME_ROOT || path.join(os.homedir(), ".harness", "dsh"));
   if (!homeRoot) errors.push("DSH_HOME_ROOT is invalid");
-  if (!fs.existsSync(PATCH_PATH)) errors.push("DSH locked profile patch is missing");
   if (!fs.existsSync(BRIDGE_PLUGIN_PATH)) errors.push("DSH bridge plugin is missing");
 
   return {
@@ -185,13 +217,14 @@ function readConfig(env = process.env, harnessFactory = null) {
     openaiUrl,
     contextWindow,
     maxTokens,
+    headroomTokens,
+    spillMaxInlineTokens,
     idleMs,
     maxProcesses,
     turnTimeoutMs,
     maxQueue,
     initializeTimeoutMs,
     homeRoot,
-    patchPath: PATCH_PATH,
     bridgePluginPath: BRIDGE_PLUGIN_PATH,
     systemPrompt: env.DSH_SYSTEM_PROMPT || DEFAULT_SYSTEM_PROMPT,
     harnessFactory,
@@ -199,7 +232,12 @@ function readConfig(env = process.env, harnessFactory = null) {
 }
 
 function contextBudgetChars(config) {
-  const tokens = config.contextWindow - PI_AI_SAFETY_TOKENS - config.maxTokens - PROMPT_WRAPPER_TOKENS;
+  const reserved = Number.isInteger(config.headroomTokens) && config.headroomTokens >= 0
+    ? config.headroomTokens
+    : 1024;
+  const contextWindow = Number.isInteger(config.contextWindow) ? config.contextWindow : DEFAULT_NUM_CTX;
+  const maxTokens = Number.isInteger(config.maxTokens) ? config.maxTokens : DEFAULT_MAX_TOKENS_CAP;
+  const tokens = contextWindow - reserved - maxTokens - PROMPT_WRAPPER_TOKENS;
   return Math.max(1024, tokens * CHARS_PER_TOKEN);
 }
 
@@ -371,19 +409,254 @@ function extractAssistantResult(result) {
   };
 }
 
+function collectErrorText(value, depth = 0, seen = new WeakSet()) {
+  if (value === null || value === undefined || depth > 4) return "";
+  if (typeof value === "string") return value;
+  if (typeof value !== "object") return String(value);
+  if (seen.has(value)) return "";
+  seen.add(value);
+  const parts = [];
+  for (const key of [
+    "message",
+    "code",
+    "data",
+    "cause",
+    "finalResponse",
+    "error",
+    "errors",
+    "failure",
+    "detail",
+  ]) {
+    const item = value[key];
+    if (item !== undefined && item !== null) {
+      parts.push(collectErrorText(item, depth + 1, seen));
+    }
+  }
+  if (Array.isArray(value.events)) {
+    for (const event of value.events) {
+      if (
+        event &&
+        typeof event === "object" &&
+        (event.type === "error" ||
+          event.type === "assistant/message" ||
+          event.error ||
+          event.data?.error ||
+          event.data?.failure)
+      ) {
+        parts.push(collectErrorText(event, depth + 1, seen));
+      }
+    }
+  }
+  return parts.filter(Boolean).join(" ");
+}
+
+function classifyPreflightText(text) {
+  if (!text) return null;
+  if (/MODEL_SWITCH_COMPACTION_FAILED|headroom[^\n]{0,80}compaction|compaction[^\n]{0,80}headroom/i.test(text)) {
+    return new DshError(
+      "dsh_model_switch_compaction_failed",
+      "DeepSeek Harness could not switch models because compaction headroom does not fit the context window",
+      { retryable: false }
+    );
+  }
+  if (
+    /CONTEXT_WINDOW_EXCEEDED|CONTEXT_LENGTH_EXCEEDED|context (?:window|length)[^\n]{0,80}(?:exceed|overflow|too (?:large|long))|maximum context length|too many tokens|context overflow/i.test(
+      text
+    )
+  ) {
+    return new DshError(
+      "dsh_context_overflow",
+      "DeepSeek Harness exceeded the model context window",
+      { retryable: false }
+    );
+  }
+  if (
+    /UNKNOWN_MODEL|MODEL_NOT_FOUND|no such model|try pulling it first|model[^\n]{0,100}(?:not found|not available|does not exist|missing)/i.test(
+      text
+    )
+  ) {
+    return new DshError(
+      "dsh_model_not_found",
+      "DeepSeek Harness model was not found by the local provider",
+      { retryable: false }
+    );
+  }
+  if (
+    /ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENOTFOUND|ETIMEDOUT|fetch failed|connection refused|socket hang up|network error|unable to connect|provider[^\n]{0,80}(?:unreachable|not reachable)/i.test(
+      text
+    )
+  ) {
+    return new DshError(
+      "dsh_provider_unreachable",
+      "DeepSeek Harness could not reach the local model provider",
+      { retryable: true }
+    );
+  }
+  return null;
+}
+
+function mapPreflightError(error) {
+  const mapped = classifyPreflightText(collectErrorText(error));
+  if (mapped) return mapped;
+  if (
+    error instanceof DshError &&
+    error.code !== "dsh_start_failed" &&
+    error.code !== "dsh_runtime_failed"
+  ) {
+    return error;
+  }
+  return new DshError("dsh_start_failed", "DeepSeek Harness startup check failed", {
+    retryable: true,
+    cause: error instanceof Error ? error : undefined,
+  });
+}
+
+const DISABLED_PROFILE_IDS = [
+  "deepseek-auth",
+  "deepseek-llm-api-extensions",
+  "plugin-package-inventory-deepseek",
+  "session-log-deepseek",
+  "llm-deepseek",
+  "tool-fs",
+  "subprocess",
+  "pty",
+  "terminal-bash",
+  "terminal-pwsh",
+  "persistent-bash",
+  "persistent-pwsh",
+  "image-offload",
+];
+
+const DEFENSIVE_DISABLED_PLUGINS = [
+  ["session-title-llm", "@deepseek-ai/dsh-session-title-first-prompt-llm"],
+  ["session-telemetry-otel", "@deepseek-ai/dsh-session-telemetry-otel"],
+  ["tool-web", "@deepseek-ai/dsh-tool-web"],
+  ["tool-pwsh", "@deepseek-ai/dsh-tool-pwsh"],
+  ["tool-subagent", "@deepseek-ai/dsh-tool-subagent"],
+  ["tool-subagent-control", "@deepseek-ai/dsh-tool-subagent-control"],
+  ["tool-subagent-fork", "@deepseek-ai/dsh-tool-subagent"],
+  ["tool-agent-team", "@deepseek-ai/dsh-tool-agent-team"],
+  ["tool-workflow", "@deepseek-ai/dsh-tool-workflow"],
+  ["deepseek-account", "@deepseek-ai/dsh-deepseek-account"],
+];
+
+function buildRuntimePatch(config, { dshHome, workspace, bridgePluginPath = config.bridgePluginPath } = {}) {
+  const insert = [
+    {
+      id: "llm-pi-ai",
+      name: "@deepseek-ai/dsh-llm-pi-ai",
+      config: {
+        providers: {
+          ollama: {
+            displayName: "Ollama",
+            apiKeyEnv: "OLLAMA_API_KEY",
+            api: "openai-completions",
+            baseURL: config.openaiUrl,
+            reasoning: "off",
+            defaultContextWindow: config.contextWindow,
+            defaultMaxTokens: config.maxTokens,
+            compat: {
+              supportsStore: false,
+              supportsDeveloperRole: false,
+              maxTokensField: "max_tokens",
+            },
+            retryPolicy: {
+              mode: "normal",
+              maxRetries: 0,
+            },
+            models: [
+              {
+                id: config.model,
+                input: ["text"],
+                contextWindow: config.contextWindow,
+                maxTokens: config.maxTokens,
+                reasoningEfforts: {
+                  off: "none",
+                  low: "low",
+                  medium: "medium",
+                  high: "high",
+                },
+              },
+            ],
+          },
+        },
+      },
+    },
+    {
+      id: "agent-default-model",
+      name: "@deepseek-ai/dsh-agent-default-model",
+      config: {
+        provider: "ollama",
+        model: config.model,
+      },
+    },
+    {
+      id: "spill-local",
+      name: "@deepseek-ai/dsh-spill-local",
+      config: {
+        root: path.join(dshHome, "spill"),
+        cleanupPeriodDays: 0,
+      },
+    },
+    {
+      id: "spill-policy",
+      name: "@deepseek-ai/dsh-spill-policy",
+      config: {
+        maxInlineTokens: config.spillMaxInlineTokens,
+      },
+    },
+    ...DEFENSIVE_DISABLED_PLUGINS.map(([id, name]) => ({
+      id,
+      name,
+      disabled: true,
+    })),
+  ];
+  if (bridgePluginPath) {
+    insert.push({
+      id: "dsh-bridge",
+      name: bridgePluginPath,
+    });
+  }
+  return [
+    ...DISABLED_PROFILE_IDS.map((id) => ({ id, disabled: true })),
+    {
+      id: "compaction-basic",
+      config: {
+        headroomTokens: config.headroomTokens,
+      },
+    },
+    {
+      id: "sandbox-policy",
+      config: {
+        mode: "read-only",
+        workspaceRoot: workspace,
+      },
+    },
+    { insert },
+  ];
+}
+
+function writeRuntimePatch(config, record, patchPath, bridgePluginPath = config.bridgePluginPath) {
+  const patch = buildRuntimePatch(config, {
+    dshHome: record.dshHome,
+    workspace: record.workspace,
+    bridgePluginPath,
+  });
+  return fsp.writeFile(patchPath, `${JSON.stringify(patch, null, 2)}\n`, { mode: 0o600 });
+}
+
 function buildChildEnv(config, bridge = null, toolsEnabled = false) {
   const env = {};
   for (const key of SAFE_CHILD_ENV_KEYS) {
     if (process.env[key] !== undefined) env[key] = process.env[key];
   }
-  env.DSH_OLLAMA_API_KEY = "ollama-local";
-  env.OLLAMA_OPENAI_URL = config.openaiUrl;
-  env.DSH_MODEL = config.model;
-  env.OLLAMA_NUM_CTX = String(config.contextWindow);
+  env.OLLAMA_API_KEY = OLLAMA_API_KEY_PLACEHOLDER;
+  env.DSH_TELEMETRY_OTLP_URL = UNREACHABLE_TELEMETRY_URL;
+  env.DSH_PERMISSION_MODE = "read-only";
   env.DSH_SYSTEM_PROMPT = config.systemPrompt;
-  env.DSH_BRIDGE_PLUGIN = config.bridgePluginPath;
   env.DSH_BRIDGE_TOOLS = toolsEnabled ? "true" : "false";
   if (bridge) {
+    env.DSH_BRIDGE_PLUGIN = config.bridgePluginPath;
     env.DSH_BRIDGE_URL = bridge.url;
     env.DSH_BRIDGE_TOKEN = bridge.token;
   }
@@ -577,6 +850,9 @@ function createDshEngine({ env = process.env, harnessFactory = null } = {}) {
   const tenants = new Map();
   const closingTasks = new Set();
   let factoryPromise = null;
+  let preflightPromise = null;
+  let preflightResult = null;
+  let preflightError = null;
   let shuttingDown = false;
   let shutdownPromise = null;
 
@@ -647,6 +923,7 @@ function createDshEngine({ env = process.env, harnessFactory = null } = {}) {
       rootDir: null,
       dshHome: null,
       workspace: null,
+      patchPath: null,
       idleTimer: null,
       lastUsedAt: Date.now(),
       bridge: null,
@@ -947,6 +1224,8 @@ function createDshEngine({ env = process.env, harnessFactory = null } = {}) {
     record.workspace = path.join(record.rootDir, "workspace");
     await fsp.mkdir(record.dshHome, { recursive: true });
     await fsp.mkdir(record.workspace, { recursive: true });
+    record.patchPath = path.join(record.dshHome, "assistant.patch.yml");
+    await writeRuntimePatch(config, record, record.patchPath);
   }
 
   async function ensureStarted(record) {
@@ -1026,8 +1305,8 @@ function createDshEngine({ env = process.env, harnessFactory = null } = {}) {
       const bridge = await ensureBridge();
       if (record.closed) await failClosedStart();
       const options = {
-        profile: "sdk-minimal",
-        patches: [config.patchPath],
+        profile: DSH_PROFILE,
+        patches: [record.patchPath],
         dshHome: record.dshHome,
         cwd: record.workspace,
         processCwd: record.workspace,
@@ -1062,6 +1341,111 @@ function createDshEngine({ env = process.env, harnessFactory = null } = {}) {
     } catch (error) {
       throw mapStartError(error);
     }
+  }
+
+  async function runPreflight() {
+    const factory = await resolveFactory();
+    let rootDir = null;
+    let harness = null;
+    try {
+      await fsp.mkdir(config.homeRoot, { recursive: true });
+      rootDir = await fsp.mkdtemp(path.join(config.homeRoot, "preflight-"));
+      const dshHome = path.join(rootDir, "dsh-home");
+      const workspace = path.join(rootDir, "workspace");
+      await fsp.mkdir(dshHome, { recursive: true });
+      await fsp.mkdir(workspace, { recursive: true });
+      const patchPath = path.join(dshHome, "assistant.patch.yml");
+      await writeRuntimePatch(config, { dshHome, workspace }, patchPath, null);
+      const options = {
+        profile: DSH_PROFILE,
+        patches: [patchPath],
+        dshHome,
+        cwd: workspace,
+        processCwd: workspace,
+        env: buildChildEnv(config, null, false),
+        provider: "ollama",
+        model: config.model,
+        reasoningEffort: "off",
+        maxTokens: 1,
+        initializeTimeoutMs: config.initializeTimeoutMs,
+      };
+      harness = await factory(options);
+      if (
+        !harness ||
+        typeof harness.session !== "function" ||
+        (harness.close !== undefined && typeof harness.close !== "function")
+      ) {
+        throw new DshError("dsh_start_failed", "DeepSeek Harness runtime failed to start", {
+          retryable: true,
+        });
+      }
+      if (typeof harness.start === "function") await harness.start();
+      const session = harness.session(
+        `preflight-${crypto.randomUUID().replace(/-/g, "")}`
+      );
+      if (!session || typeof session.run !== "function") {
+        throw new DshError("dsh_start_failed", "DeepSeek Harness runtime failed to start", {
+          retryable: true,
+        });
+      }
+      const result = await raceWithGuard(
+        Promise.resolve().then(() => session.run(PREFLIGHT_PROMPT)),
+        { timeoutMs: config.initializeTimeoutMs }
+      );
+      if (result?.finishReason === "error" || result?.finishReason === "aborted") {
+        const mapped = classifyPreflightText(collectErrorText(result));
+        if (mapped) throw mapped;
+        throw new DshError("dsh_start_failed", "DeepSeek Harness startup check failed", {
+          retryable: true,
+        });
+      }
+      return { ok: true, at: Date.now() };
+    } finally {
+      if (harness && typeof harness.close === "function") {
+        try {
+          await harness.close();
+        } catch {
+        }
+      }
+      if (rootDir) {
+        try {
+          await fsp.rm(rootDir, { recursive: true, force: true });
+        } catch {
+        }
+      }
+    }
+  }
+
+  async function preflight({ force = false } = {}) {
+    if (!config.enabled) return { skipped: true, reason: "disabled" };
+    if (!config.valid) {
+      const error = new DshError(
+        "dsh_invalid_config",
+        config.errorMessage || "Invalid DeepSeek Harness configuration"
+      );
+      preflightError = error;
+      throw error;
+    }
+    if (config.harnessFactory && !force) {
+      return { skipped: true, reason: "test_factory" };
+    }
+    if (preflightResult && !force) return preflightResult;
+    if (preflightPromise) return preflightPromise;
+    preflightPromise = runPreflight()
+      .then((result) => {
+        preflightResult = result;
+        preflightError = null;
+        return result;
+      })
+      .catch((error) => {
+        const mapped = mapPreflightError(error);
+        preflightError = mapped;
+        throw mapped;
+      })
+      .finally(() => {
+        preflightPromise = null;
+      });
+    return preflightPromise;
   }
 
   async function *streamChatParts(options = {}) {
@@ -1373,12 +1757,6 @@ function createDshEngine({ env = process.env, harnessFactory = null } = {}) {
     const tenant = tenantId ? tenants.get(String(tenantId)) : null;
     const nodeSupported = Boolean(config.harnessFactory) || isSupportedNodeVersion();
     const configured = Boolean(config.enabled && config.valid && nodeSupported);
-    let status;
-    if (!config.enabled) status = "disabled";
-    else if (!config.valid) status = "invalid_config";
-    else if (!nodeSupported) status = "node_unsupported";
-    else if (tenant?.lastError) status = "error";
-    else status = "ready";
     const configError = config.enabled && !config.valid
       ? {
           code: "dsh_invalid_config",
@@ -1387,6 +1765,13 @@ function createDshEngine({ env = process.env, harnessFactory = null } = {}) {
           at: null,
         }
       : null;
+    const preflightSanitized = preflightError ? sanitizeError(preflightError) : null;
+    let status;
+    if (!config.enabled) status = "disabled";
+    else if (!config.valid) status = "invalid_config";
+    else if (!nodeSupported) status = "node_unsupported";
+    else if (tenant?.lastError || preflightError) status = "error";
+    else status = "ready";
     return {
       enabled: config.enabled,
       configured,
@@ -1396,11 +1781,18 @@ function createDshEngine({ env = process.env, harnessFactory = null } = {}) {
       model: config.model,
       contextWindow: config.contextWindow,
       maxTokens: config.maxTokens,
+      headroomTokens: config.headroomTokens,
+      spillMaxInlineTokens: config.spillMaxInlineTokens,
       processCount: tenant ? processCount(tenant) : 0,
       maxProcesses: config.maxProcesses,
       queued: tenant ? tenant.queue.length : 0,
       maxQueue: config.maxQueue,
-      lastError: tenant?.lastError || configError || null,
+      preflight: preflightResult
+        ? { ok: true, at: preflightResult.at }
+        : preflightError
+          ? { ok: false, error: preflightSanitized }
+          : null,
+      lastError: tenant?.lastError || configError || preflightSanitized || null,
     };
   }
 
@@ -1433,6 +1825,7 @@ function createDshEngine({ env = process.env, harnessFactory = null } = {}) {
     config,
     streamChatParts,
     completeChat,
+    preflight,
     getStatus,
     shutdown,
     isEnabled: () => config.enabled,
@@ -1465,6 +1858,10 @@ async function completeChat(options = {}) {
   return getDefaultEngine().completeChat(options);
 }
 
+async function preflight(options = {}) {
+  return getDefaultEngine().preflight(options);
+}
+
 function setDefaultEngineForTests(engine) {
   defaultEngine = engine;
 }
@@ -1481,11 +1878,14 @@ module.exports = {
   createDshEngine,
   getDefaultEngine,
   completeChat,
+  preflight,
   getStatus,
   shutdown,
   setDefaultEngineForTests,
   resetDefaultEngineForTests,
   contextBudgetChars,
   buildPrompt,
+  buildChildEnv,
+  buildRuntimePatch,
   extractAssistantResult,
 };
